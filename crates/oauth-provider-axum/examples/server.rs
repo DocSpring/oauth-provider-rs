@@ -80,7 +80,10 @@ async fn main() {
     let provider = Arc::new(Provider::new(config, MemoryStorage::new()).expect("a valid config"));
     let verifier: Arc<dyn Verify> = Arc::new(ResourceVerifier::new(provider.clone(), &resource));
     let mcp = Router::new()
-        .route("/mcp", get(|Authorized(v): Authorized| async move { format!("Hello, {}. Scopes: {:?}\n", v.subject, v.scopes) }))
+        .route(
+            "/mcp",
+            get(|Authorized(v): Authorized| async move { format!("Hello, {}. Scopes: {:?}\n", v.subject, v.scopes) }),
+        )
         .layer(axum::middleware::from_fn_with_state(verifier, oauth_provider_axum::require_bearer));
     let app = Router::new()
         .merge(oauth_provider_axum::endpoints(provider.clone()))

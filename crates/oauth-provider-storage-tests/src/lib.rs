@@ -201,8 +201,14 @@ async fn looking_up_a_code_changes_nothing<S: Storage>(s: Arc<S>) {
     for _ in 0..2 {
         let found = s.code("h1").await.unwrap().expect("found");
         assert!(!found.used);
-        assert_eq!((found.family_id.as_str(), found.client_id.as_str(), found.subject.as_str()), ("fam-1", "abc", "user-1"));
-        assert_eq!((found.redirect_uri, found.code_challenge, found.resource), (c.redirect_uri.clone(), c.code_challenge.clone(), c.resource.clone()));
+        assert_eq!(
+            (found.family_id.as_str(), found.client_id.as_str(), found.subject.as_str()),
+            ("fam-1", "abc", "user-1")
+        );
+        assert_eq!(
+            (found.redirect_uri, found.code_challenge, found.resource),
+            (c.redirect_uri.clone(), c.code_challenge.clone(), c.resource.clone())
+        );
         assert_eq!((found.scope.as_str(), found.expires_at), ("mcp org:acme", c.expires_at));
     }
     assert!(s.code("nope").await.unwrap().is_none());

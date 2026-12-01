@@ -391,14 +391,17 @@ pub fn refused(verifier: &dyn Verify, refusal: &Refusal) -> Response {
             res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
             return res;
         }
-        Refusal::Missing => {
-            (StatusCode::UNAUTHORIZED, json!({"error": "unauthorized", "error_description": "This needs an access token."}))
-        }
+        Refusal::Missing => (
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "unauthorized", "error_description": "This needs an access token."}),
+        ),
         Refusal::InsufficientScope { scope } => (
             StatusCode::FORBIDDEN,
             json!({"error": "insufficient_scope", "error_description": format!("This needs the scopes: {scope}.")}),
         ),
-        Refusal::Invalid(why) => (StatusCode::UNAUTHORIZED, json!({"error": "invalid_token", "error_description": why})),
+        Refusal::Invalid(why) => {
+            (StatusCode::UNAUTHORIZED, json!({"error": "invalid_token", "error_description": why}))
+        }
         _ => (StatusCode::UNAUTHORIZED, json!({"error": "invalid_token"})),
     };
     let mut res = (status, axum::Json(body)).into_response();

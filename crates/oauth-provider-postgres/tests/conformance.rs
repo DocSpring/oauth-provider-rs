@@ -22,7 +22,10 @@ async fn postgres_storage_conforms() {
     oauth_provider_storage_tests::run(|| {
         let pool = pool.clone();
         async move {
-            sqlx::query("TRUNCATE oauth_tokens, oauth_codes, oauth_families, oauth_clients").execute(&pool).await.expect("truncate");
+            sqlx::query("TRUNCATE oauth_tokens, oauth_codes, oauth_families, oauth_clients")
+                .execute(&pool)
+                .await
+                .expect("truncate");
             PostgresStorage::new(pool)
         }
     })

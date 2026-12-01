@@ -42,7 +42,13 @@ impl State {
     }
 
     fn push(&mut self, t: &NewTokens, code_hash: Option<String>) {
-        self.tokens.push(TokenRow { t: t.clone(), code_hash, refreshed_at: None, revoked_at: None, last_used_at: None });
+        self.tokens.push(TokenRow {
+            t: t.clone(),
+            code_hash,
+            refreshed_at: None,
+            revoked_at: None,
+            last_used_at: None,
+        });
     }
 
     fn disconnect(&mut self, at: DateTime<Utc>, pick: impl Fn(&str, &str) -> bool) -> u64 {
@@ -201,7 +207,9 @@ impl Storage for MemoryStorage {
         Ok(self.with(|s| {
             s.tokens
                 .iter()
-                .find(|r| (r.t.access_hash == token_hash || r.t.refresh_hash == token_hash) && r.t.client_id == client_id)
+                .find(|r| {
+                    (r.t.access_hash == token_hash || r.t.refresh_hash == token_hash) && r.t.client_id == client_id
+                })
                 .map(|r| r.t.family_id.clone())
         }))
     }
@@ -246,7 +254,10 @@ impl Storage for MemoryStorage {
                 .into_iter()
                 .map(|(client_id, (first, latest, used))| {
                     let name = s.clients.get(client_id).map_or_else(|| client_id.to_string(), |c| c.name.clone());
-                    (latest, Connection { client_id: client_id.to_string(), name, connected_at: first, last_used_at: used })
+                    (
+                        latest,
+                        Connection { client_id: client_id.to_string(), name, connected_at: first, last_used_at: used },
+                    )
                 })
                 .collect();
             out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.client_id.cmp(&b.1.client_id)));

@@ -246,11 +246,13 @@ impl Storage for PostgresStorage {
 
     async fn exchange_code(&self, code_hash: &str, at: DateTime<Utc>, t: &NewTokens) -> Result<Exchange> {
         let mut tx = self.pool.begin().await.map_err(db)?;
-        let row = sqlx::query("SELECT family_id, used_at IS NOT NULL AS used FROM oauth_codes WHERE code_hash = $1 FOR UPDATE")
-            .bind(code_hash)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?;
+        let row = sqlx::query(
+            "SELECT family_id, used_at IS NOT NULL AS used FROM oauth_codes WHERE code_hash = $1 FOR UPDATE",
+        )
+        .bind(code_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
         let Some(r) = row else { return Ok(Exchange::Unknown) };
         let family: String = r.try_get("family_id").map_err(db)?;
         let used: bool = r.try_get("used").map_err(db)?;

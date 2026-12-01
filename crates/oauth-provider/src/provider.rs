@@ -814,7 +814,14 @@ impl<S: Storage> Provider<S> {
     }
 
     /// A new pair of tokens for a family, and the token endpoint's answer for it.
-    fn new_tokens(&self, family_id: &str, client_id: &str, subject: &str, resource: &str, scope: &str) -> (NewTokens, Issued) {
+    fn new_tokens(
+        &self,
+        family_id: &str,
+        client_id: &str,
+        subject: &str,
+        resource: &str,
+        scope: &str,
+    ) -> (NewTokens, Issued) {
         let now = self.now();
         let l = &self.config.lifetimes;
         let access_token = self.config.prefixes.new_access();
@@ -968,7 +975,9 @@ impl<S: Storage> Provider<S> {
             .then(|| self.config.introspection.iter().find(|c| token::digests_match(&c.secret_hash, &given)))
             .flatten();
         let Some(caller) = caller else {
-            return Err(OAuthError::unauthorized_bearer("Send a resource server's introspection secret as a bearer token."));
+            return Err(OAuthError::unauthorized_bearer(
+                "Send a resource server's introspection secret as a bearer token.",
+            ));
         };
         let form = content_type
             .and_then(|v| v.split(';').next())

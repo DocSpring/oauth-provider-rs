@@ -235,7 +235,10 @@ impl Config {
             return bad("at least one scope is needed, and scopes can't be empty or contain spaces".into());
         }
         let p = &self.prefixes;
-        if p.access.is_empty() || p.refresh.is_empty() || p.access == p.refresh || p.access.starts_with(&p.refresh)
+        if p.access.is_empty()
+            || p.refresh.is_empty()
+            || p.access == p.refresh
+            || p.access.starts_with(&p.refresh)
             || p.refresh.starts_with(&p.access)
         {
             return bad("the access and refresh token prefixes must be set and distinct".into());
@@ -273,12 +276,20 @@ mod tests {
     #[test]
     fn mistakes_are_caught_at_startup() {
         assert_eq!(ok().validate(), Ok(()));
-        assert!(Config::new("http://localhost:5150", "http://localhost:5150/oauth/authorize", "http://localhost:5150/mcp")
-            .validate()
-            .is_ok());
+        assert!(
+            Config::new("http://localhost:5150", "http://localhost:5150/oauth/authorize", "http://localhost:5150/mcp")
+                .validate()
+                .is_ok()
+        );
         let bad = |c: Config| c.validate().unwrap_err().0;
-        assert!(bad(Config::new("http://mcp.example.com", "https://a.example/o", "https://mcp.example.com/mcp")).contains("https"));
-        assert!(bad(Config::new("https://mcp.example.com?x=1", "https://a.example/o", "https://m.example/mcp")).contains("query"));
+        assert!(
+            bad(Config::new("http://mcp.example.com", "https://a.example/o", "https://mcp.example.com/mcp"))
+                .contains("https")
+        );
+        assert!(
+            bad(Config::new("https://mcp.example.com?x=1", "https://a.example/o", "https://m.example/mcp"))
+                .contains("query")
+        );
         assert!(bad(ok().with_scopes(&[])).contains("scope"));
         assert!(bad(ok().with_scopes(&["a b"])).contains("scope"));
         let mut c = ok();

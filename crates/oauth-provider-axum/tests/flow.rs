@@ -734,7 +734,12 @@ async fn a_refused_refresh_spends_nothing_and_scopes_and_introspection_are_scope
     let back = w.approve(&auth_params(&id, "https://app.example/cb", &challenge), "user-1").await;
 
     // With two registered redirect URIs, the token request must say which one it used.
-    let body = form(&[("grant_type", "authorization_code"), ("client_id", &id), ("code", &back["code"]), ("code_verifier", VERIFIER)]);
+    let body = form(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", &id),
+        ("code", &back["code"]),
+        ("code_verifier", VERIFIER),
+    ]);
     let (status, _, e) = w.post_form("/oauth/token", body, None).await;
     assert_eq!((status, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")), "{e}");
     let (status, t) = w.exchange(&id, &back["code"], "https://app.example/cb").await;
@@ -743,8 +748,12 @@ async fn a_refused_refresh_spends_nothing_and_scopes_and_introspection_are_scope
     let refresh = t["refresh_token"].as_str().unwrap().to_string();
 
     // A refresh with the wrong resource, or from another client, is refused and leaves the connection alone.
-    let body = form(&[("grant_type", "refresh_token"), ("client_id", &id), ("refresh_token", &refresh),
-        ("resource", "https://other.example/mcp")]);
+    let body = form(&[
+        ("grant_type", "refresh_token"),
+        ("client_id", &id),
+        ("refresh_token", &refresh),
+        ("resource", "https://other.example/mcp"),
+    ]);
     let (_, _, e) = w.post_form("/oauth/token", body, None).await;
     assert_eq!(e["error"], "invalid_target");
     let other = w.register(json!({"client_name": "Other", "redirect_uris": ["https://o.example/cb"], "token_endpoint_auth_method": "none"})).await;
@@ -772,16 +781,24 @@ async fn a_refused_refresh_spends_nothing_and_scopes_and_introspection_are_scope
             .with_introspection(&digest("api-only"), &["https://api.example.com/"]);
         Arc::new(Provider::new(config, MemoryStorage::new()).unwrap())
     };
-    let reg = w2.register(br#"{"redirect_uris": ["https://app.example/cb"], "token_endpoint_auth_method": "none"}"#).await.unwrap();
+    let reg = w2
+        .register(br#"{"redirect_uris": ["https://app.example/cb"], "token_endpoint_auth_method": "none"}"#)
+        .await
+        .unwrap();
     let cid = reg["client_id"].as_str().unwrap();
     let q = format!("response_type=code&client_id={cid}&code_challenge={challenge}&code_challenge_method=S256");
     let req = w2.authorization(&oauth_provider::parse_params(&q).unwrap()).await.unwrap();
     let to = w2.approve(&req, "user-1", &req.scopes).await.unwrap();
     let code = query_of(&to)["code"].clone();
     let body = format!("grant_type=authorization_code&client_id={cid}&code={code}&code_verifier={VERIFIER}");
-    let mcp_token = w2.token(body.as_bytes(), Some("application/x-www-form-urlencoded"), None).await.unwrap().access_token;
+    let mcp_token =
+        w2.token(body.as_bytes(), Some("application/x-www-form-urlencoded"), None).await.unwrap().access_token;
     let i = w2
-        .introspect(format!("token={mcp_token}").as_bytes(), Some("application/x-www-form-urlencoded"), Some("Bearer api-only"))
+        .introspect(
+            format!("token={mcp_token}").as_bytes(),
+            Some("application/x-www-form-urlencoded"),
+            Some("Bearer api-only"),
+        )
         .await
         .unwrap();
     assert_eq!(i, json!({"active": false}), "a token for the MCP resource isn't the API server's business");
