@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
@@ -14,13 +14,13 @@ keywords = ["oauth", "oauth2", "mcp", "authorization", "pkce"]
 categories = ["authentication", "web-programming::http-server"]
 
 [workspace.dependencies]
-oauth-provider = { path = "crates/oauth-provider", version = "0.1.1" }
-oauth-provider-axum = { path = "crates/oauth-provider-axum", version = "0.1.1" }
-oauth-provider-mcp = { path = "crates/oauth-provider-mcp", version = "0.1.1" }
-oauth-provider-postgres = { path = "crates/oauth-provider-postgres", version = "0.1.1" }
-oauth-provider-sqlite = { path = "crates/oauth-provider-sqlite", version = "0.1.1" }
-oauth-provider-storage-tests = { path = "crates/oauth-provider-storage-tests", version = "0.1.1" }
-oauth-provider-verify = { path = "crates/oauth-provider-verify", version = "0.1.1" }
+oauth-provider = { path = "crates/oauth-provider", version = "0.1.2" }
+oauth-provider-axum = { path = "crates/oauth-provider-axum", version = "0.1.2" }
+oauth-provider-mcp = { path = "crates/oauth-provider-mcp", version = "0.1.2" }
+oauth-provider-postgres = { path = "crates/oauth-provider-postgres", version = "0.1.2" }
+oauth-provider-sqlite = { path = "crates/oauth-provider-sqlite", version = "0.1.2" }
+oauth-provider-storage-tests = { path = "crates/oauth-provider-storage-tests", version = "0.1.2" }
+oauth-provider-verify = { path = "crates/oauth-provider-verify", version = "0.1.2" }
 
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["form", "json", "query", "tokio", "http1"] }

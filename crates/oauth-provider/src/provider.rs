@@ -416,7 +416,7 @@ impl<S: Storage> Provider<S> {
         let mut m = json!({
             "resource": resource,
             "authorization_servers": [c.issuer],
-            "scopes_supported": c.scopes,
+            "scopes_supported": c.scopes_for(resource),
             "bearer_methods_supported": ["header"],
             "resource_name": c.service_name,
         });

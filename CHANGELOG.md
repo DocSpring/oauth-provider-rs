@@ -5,6 +5,15 @@ and the crates follow [semantic versioning](https://semver.org/). All crates in 
 
 ## [Unreleased]
 
+## [0.1.2]
+
+### Added
+
+- oauth-provider: `Config::with_resource_scopes(resource, scopes)` sets the scopes one resource's protected resource
+  metadata advertises. A server with a public endpoint and a staff-only one no longer lists the staff scope on the
+  public endpoint's metadata, which made clients such as Claude Code ask everyone for it. Resources without their own
+  list still advertise every scope.
+
 ## [0.1.1]
 
 ### Changed

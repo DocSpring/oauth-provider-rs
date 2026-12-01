@@ -73,6 +73,10 @@ pub struct Config {
     pub resources: Vec<String>,
     /// The scopes a client may ask for. The first is used when a request names none.
     pub scopes: Vec<String>,
+    /// Scopes to advertise for particular resources (their protected resource metadata, RFC 9728), when a resource
+    /// shouldn't list every scope: a staff-only endpoint's scope stays off the public endpoint's metadata, so clients
+    /// don't ask everyone for it. Resources not named here advertise `scopes`.
+    pub resource_scopes: Vec<(String, Vec<String>)>,
     /// Whether clients may use client ID metadata documents.
     pub metadata_documents: bool,
     /// The prefixes of issued secrets.
@@ -109,6 +113,7 @@ impl Config {
             authorization_endpoint: authorization_endpoint.to_string(),
             resources: vec![resource.to_string()],
             scopes: vec!["mcp".to_string()],
+            resource_scopes: vec![],
             metadata_documents: true,
             prefixes: Prefixes::default(),
             lifetimes: Lifetimes::default(),
@@ -126,6 +131,22 @@ impl Config {
     pub fn with_scopes(mut self, scopes: &[&str]) -> Self {
         self.scopes = scopes.iter().map(|s| (*s).to_string()).collect();
         self
+    }
+
+    /// The scopes a resource's metadata advertises (it must also be one of `resources`). Without this, a resource
+    /// advertises every scope in `scopes`.
+    #[must_use]
+    pub fn with_resource_scopes(mut self, resource: &str, scopes: &[&str]) -> Self {
+        let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
+        self.resource_scopes.retain(|(r, _)| r != resource);
+        self.resource_scopes.push((resource.to_string(), scopes));
+        self
+    }
+
+    /// The scopes a resource advertises.
+    #[must_use]
+    pub fn scopes_for(&self, resource: &str) -> &[String] {
+        self.resource_scopes.iter().find(|(r, _)| r == resource).map_or(&self.scopes, |(_, s)| s)
     }
 
     /// Adds a resource tokens can be issued for.
@@ -245,6 +266,14 @@ impl Config {
         if self.scopes.is_empty() || self.scopes.iter().any(|s| s.is_empty() || s.contains(' ')) {
             return bad("at least one scope is needed, and scopes can't be empty or contain spaces".into());
         }
+        for (resource, scopes) in &self.resource_scopes {
+            if !self.resources.contains(resource) {
+                return bad(format!("resource scopes name {resource}, which isn't one of the resources"));
+            }
+            if scopes.is_empty() || scopes.iter().any(|s| !self.scopes.contains(s)) {
+                return bad(format!("{resource}'s scopes must be some of the server's scopes: {scopes:?}"));
+            }
+        }
         let p = &self.prefixes;
         if p.access.is_empty()
             || p.refresh.is_empty()
@@ -309,5 +338,22 @@ mod tests {
         let same = Prefixes { access: "x_".into(), refresh: "x_".into(), client_secret: "y_".into() };
         assert!(bad(ok().with_prefixes(same)).contains("prefixes"));
         assert!(bad(ok().with_introspection("h", &["https://elsewhere.example/"])).contains("isn't configured"));
+    }
+
+    #[test]
+    fn a_resource_can_advertise_some_of_the_scopes() {
+        let admin = "https://mcp.example.com/mcp/admin";
+        let c = ok()
+            .with_scopes(&["mcp", "admin"])
+            .with_resource(admin)
+            .with_resource_scopes("https://mcp.example.com/mcp", &["mcp"])
+            .with_resource_scopes(admin, &["admin"]);
+        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(c.scopes_for("https://mcp.example.com/mcp"), ["mcp"]);
+        assert_eq!(c.scopes_for(admin), ["admin"]);
+        assert_eq!(ok().with_scopes(&["mcp", "admin"]).scopes_for(admin), ["mcp", "admin"], "everything by default");
+        let bad = |c: Config| c.validate().unwrap_err().0;
+        assert!(bad(ok().with_resource_scopes("https://elsewhere.example/mcp", &["mcp"])).contains("isn't one of"));
+        assert!(bad(ok().with_resource_scopes("https://mcp.example.com/mcp", &["nope"])).contains("some of"));
     }
 }
