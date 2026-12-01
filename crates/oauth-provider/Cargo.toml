@@ -1,7 +1,7 @@
 [package]
 name = "oauth-provider"
 description = "An OAuth 2.1 authorization server core: PKCE, dynamic registration, client ID metadata documents, resource-bound tokens and refresh rotation, over a storage trait you implement."
-readme = "README.md"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

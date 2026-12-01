@@ -214,6 +214,70 @@ pub enum Refusal {
     Missing,
     /// A token that isn't live (unknown, expired, revoked) or isn't for this resource.
     Invalid(String),
+    /// The token couldn't be checked: storage or the introspection endpoint failed. A 503, not a 401, so clients
+    /// retry instead of throwing their tokens away.
+    Unavailable(String),
+}
+
+/// Verifies bearer tokens for one resource: in the same process (`ResourceVerifier`) or over the network
+/// (`oauth-provider-verify`'s `Introspector`). The axum middleware takes any `Verify`.
+#[async_trait]
+pub trait Verify: Send + Sync + 'static {
+    /// The live token's grant, or why it was refused. `None` means the request had no bearer token.
+    async fn verify(&self, token: Option<&str>) -> Result<Verified, Refusal>;
+
+    /// The `WWW-Authenticate` value for a 401 with this refusal.
+    fn challenge(&self, refusal: &Refusal) -> String;
+}
+
+/// Verifies tokens for `resource` against a `Provider` in this process.
+pub struct ResourceVerifier<S: Storage> {
+    provider: Arc<Provider<S>>,
+    resource: String,
+}
+
+impl<S: Storage> ResourceVerifier<S> {
+    /// A verifier for one of the provider's resources.
+    pub fn new(provider: Arc<Provider<S>>, resource: &str) -> Self {
+        Self { provider, resource: resource.to_string() }
+    }
+}
+
+#[async_trait]
+impl<S: Storage> Verify for ResourceVerifier<S> {
+    async fn verify(&self, token: Option<&str>) -> Result<Verified, Refusal> {
+        let Some(token) = token else { return Err(Refusal::Missing) };
+        match self.provider.verify(token, &self.resource).await {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::error!(error = %e, "oauth storage error while verifying a token");
+                Err(Refusal::Unavailable("The token couldn't be checked. Try again.".into()))
+            }
+        }
+    }
+
+    fn challenge(&self, refusal: &Refusal) -> String {
+        self.provider.challenge(&self.resource, refusal)
+    }
+}
+
+/// The `WWW-Authenticate` value for a 401 from `resource` (RFC 9728 section 5.1, RFC 6750 section 3): it points at the
+/// resource's metadata, which is how an MCP client finds the authorization server.
+#[must_use]
+pub fn challenge(resource: &str, scopes: &[String], refusal: &Refusal) -> String {
+    let metadata = resource::metadata_url(resource);
+    let scope = scopes.join(" ");
+    let clean = |s: &str| s.replace(['"', '\\'], "");
+    match refusal {
+        Refusal::Missing | Refusal::Unavailable(_) => {
+            format!("Bearer resource_metadata=\"{metadata}\", scope=\"{scope}\"")
+        }
+        Refusal::Invalid(why) => format!(
+            "Bearer resource_metadata=\"{metadata}\", scope=\"{scope}\", error=\"invalid_token\", \
+             error_description=\"{}\"",
+            clean(why)
+        ),
+    }
 }
 
 /// The bearer token in an `Authorization` header's value: `None` for no header, `Some("")` for another scheme or no
@@ -330,20 +394,9 @@ impl<S: Storage> Provider<S> {
         m
     }
 
-    /// The `WWW-Authenticate` header for a 401 from a resource (RFC 9728 section 5.1, RFC 6750 section 3): it points
-    /// at the resource's metadata, which is how an MCP client finds this server.
+    /// The `WWW-Authenticate` header for a 401 from one of this server's resources (`challenge`).
     pub fn challenge(&self, resource: &str, refusal: &Refusal) -> String {
-        let metadata = resource::metadata_url(resource);
-        let scope = self.config.scopes.join(" ");
-        let clean = |s: &str| s.replace(['"', '\\'], "");
-        match refusal {
-            Refusal::Missing => format!("Bearer resource_metadata=\"{metadata}\", scope=\"{scope}\""),
-            Refusal::Invalid(why) => format!(
-                "Bearer resource_metadata=\"{metadata}\", scope=\"{scope}\", error=\"invalid_token\", \
-                 error_description=\"{}\"",
-                clean(why)
-            ),
-        }
+        challenge(resource, &self.config.scopes, refusal)
     }
 
     // Registration.

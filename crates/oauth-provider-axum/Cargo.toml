@@ -1,0 +1,30 @@
+[package]
+name = "oauth-provider-axum"
+description = "oauth-provider's endpoints on axum: metadata, registration, the consent page's flow, token, revocation and introspection, plus a bearer-token middleware."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+oauth-provider.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+chrono.workspace = true
+oauth-provider = { workspace = true, features = ["memory"] }
+tokio.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

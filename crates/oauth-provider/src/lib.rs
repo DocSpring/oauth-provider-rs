@@ -53,8 +53,8 @@ pub use clients::{Client, KnownClient};
 pub use config::{Config, Lifetimes};
 pub use error::OAuthError;
 pub use provider::{
-    AuthorizationRequest, AuthorizeError, Clock, Documents, Issued, NoDocuments, Provider, Refusal, Verified, bearer,
-    parse_params,
+    AuthorizationRequest, AuthorizeError, Clock, Documents, Issued, NoDocuments, Provider, Refusal, ResourceVerifier,
+    Verified, Verify, bearer, challenge, parse_params,
 };
 pub use storage::{Storage, StorageError};
 pub use token::Prefixes;
