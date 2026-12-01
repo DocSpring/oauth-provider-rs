@@ -203,8 +203,8 @@ pub struct Verified {
     pub resource: String,
     /// When it stops working.
     pub expires_at: DateTime<Utc>,
-    /// The connection it belongs to, for revoking it.
-    pub family_id: String,
+    /// The connection it belongs to, for revoking it. `None` when verified by introspection, which doesn't say.
+    pub family_id: Option<String>,
 }
 
 /// Why a bearer token was refused.
@@ -984,7 +984,7 @@ impl<S: Storage> Provider<S> {
             scopes: a.scope.split(' ').filter(|s| !s.is_empty()).map(str::to_string).collect(),
             resource: a.resource,
             expires_at: a.expires_at,
-            family_id: a.family_id,
+            family_id: Some(a.family_id),
         }))
     }
 }

@@ -1052,6 +1052,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oauth-provider-verify"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "oauth-provider",
+ "oauth-provider-axum",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "objc2-core-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
