@@ -1,0 +1,28 @@
+[package]
+name = "oauth-provider-sqlite"
+description = "SQLite storage for oauth-provider, on sqlx."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+oauth-provider.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["sqlite"] }
+
+[dev-dependencies]
+oauth-provider-storage-tests.workspace = true
+tokio.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

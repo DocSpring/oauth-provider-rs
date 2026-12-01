@@ -1,0 +1,24 @@
+[package]
+name = "oauth-provider-storage-tests"
+description = "The conformance suite every oauth-provider Storage implementation must pass: atomic code and refresh-token consumption, family revocation, connections and sweeping."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+chrono.workspace = true
+oauth-provider.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+oauth-provider = { workspace = true, features = ["memory"] }
+
+[lints]
+workspace = true
