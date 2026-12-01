@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/oauth-provider", "crates/oauth-provider-storage-tests", "crates/oauth-provider-postgres", "crates/oauth-provider-sqlite"]
+members = ["crates/oauth-provider", "crates/oauth-provider-storage-tests", "crates/oauth-provider-postgres", "crates/oauth-provider-sqlite", "crates/oauth-provider-mcp"]
 
 [workspace.package]
 version = "0.1.0"

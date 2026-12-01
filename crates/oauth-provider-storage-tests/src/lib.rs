@@ -140,7 +140,11 @@ async fn clients_are_stored_and_found<S: Storage>(s: Arc<S>) {
     s.insert_client(&c).await.unwrap();
     assert_eq!(s.client("abc").await.unwrap(), Some(c), "the stored client reads back the same");
     assert_eq!(s.client("nope").await.unwrap(), None);
-    let doc = Client { secret_hash: None, client_uri: None, ..client("https://app.example/c.json", Registration::MetadataDocument) };
+    let doc = Client {
+        secret_hash: None,
+        client_uri: None,
+        ..client("https://app.example/c.json", Registration::MetadataDocument)
+    };
     s.upsert_client(&doc).await.unwrap();
     assert_eq!(s.client("https://app.example/c.json").await.unwrap(), Some(doc));
 }
@@ -241,7 +245,10 @@ async fn rotating_a_refresh_token_reports_reuse<S: Storage>(s: Arc<S>) {
     let first = s.rotate_refresh("refresh-1", t0()).await.unwrap().expect("found");
     assert_eq!(first.refreshed_at, None);
     assert_eq!(first.revoked_at, None);
-    assert_eq!((first.family_id.as_str(), first.client_id.as_str(), first.subject.as_str()), ("fam-1", "abc", "user-1"));
+    assert_eq!(
+        (first.family_id.as_str(), first.client_id.as_str(), first.subject.as_str()),
+        ("fam-1", "abc", "user-1")
+    );
     assert_eq!((first.scope.as_str(), first.resource.as_str()), ("mcp", "https://mcp.example.com/mcp"));
     assert_eq!(first.refresh_expires_at, t0() + Duration::days(90));
     assert!(s.access("access-1", t0()).await.unwrap().is_none(), "rotating revokes the pair's access token");

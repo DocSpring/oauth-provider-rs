@@ -87,8 +87,7 @@ fn db(e: sqlx::Error) -> StorageError {
     StorageError::new(e)
 }
 
-const CLIENT_COLUMNS: &str =
-    "client_id, registration, name, client_uri, redirect_uris, secret_hash, metadata_fetched_at, created_at, last_connected_at";
+const CLIENT_COLUMNS: &str = "client_id, registration, name, client_uri, redirect_uris, secret_hash, metadata_fetched_at, created_at, last_connected_at";
 
 fn client_from(row: &PgRow) -> Result<Client> {
     let registration: String = row.try_get("registration").map_err(db)?;
@@ -381,15 +380,13 @@ impl Storage for PostgresStorage {
 
     async fn disconnect(&self, subject: &str, client_id: &str, at: DateTime<Utc>) -> Result<u64> {
         let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query(
-            "UPDATE oauth_codes SET used_at = $3 WHERE subject = $1 AND client_id = $2 AND used_at IS NULL",
-        )
-        .bind(subject)
-        .bind(client_id)
-        .bind(at)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
+        sqlx::query("UPDATE oauth_codes SET used_at = $3 WHERE subject = $1 AND client_id = $2 AND used_at IS NULL")
+            .bind(subject)
+            .bind(client_id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
         let r = sqlx::query(
             "UPDATE oauth_tokens SET revoked_at = $3 WHERE subject = $1 AND client_id = $2 AND revoked_at IS NULL",
         )

@@ -105,8 +105,7 @@ fn get_opt_time(row: &SqliteRow, col: &str) -> Result<Option<DateTime<Utc>>> {
     row.try_get::<Option<i64>, _>(col).map_err(db)?.map(time).transpose()
 }
 
-const CLIENT_COLUMNS: &str =
-    "client_id, registration, name, client_uri, redirect_uris, secret_hash, metadata_fetched_at, created_at, last_connected_at";
+const CLIENT_COLUMNS: &str = "client_id, registration, name, client_uri, redirect_uris, secret_hash, metadata_fetched_at, created_at, last_connected_at";
 
 fn client_from(row: &SqliteRow) -> Result<Client> {
     let registration: String = row.try_get("registration").map_err(db)?;

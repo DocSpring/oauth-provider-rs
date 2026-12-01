@@ -1,0 +1,27 @@
+[package]
+name = "oauth-provider-mcp"
+description = "MCP additions for oauth-provider: the MCP clients to recognise (Claude, ChatGPT, Codex, VS Code) and an SSRF-safe fetcher for client ID metadata documents."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+oauth-provider.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+oauth-provider = { workspace = true, features = ["memory"] }
+
+[lints]
+workspace = true
