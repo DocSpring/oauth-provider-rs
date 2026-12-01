@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/oauth-provider"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+repository = "https://github.com/DocSpring/oauth-provider-rs"
+homepage = "https://github.com/DocSpring/oauth-provider-rs"
+authors = ["DocSpring <engineering@docspring.com>"]
+keywords = ["oauth", "oauth2", "mcp", "authorization", "pkce"]
+categories = ["authentication", "web-programming::http-server"]
+
+[workspace.dependencies]
+oauth-provider = { path = "crates/oauth-provider", version = "0.1.0" }
+oauth-provider-axum = { path = "crates/oauth-provider-axum", version = "0.1.0" }
+oauth-provider-mcp = { path = "crates/oauth-provider-mcp", version = "0.1.0" }
+oauth-provider-postgres = { path = "crates/oauth-provider-postgres", version = "0.1.0" }
+oauth-provider-sqlite = { path = "crates/oauth-provider-sqlite", version = "0.1.0" }
+oauth-provider-storage-tests = { path = "crates/oauth-provider-storage-tests", version = "0.1.0" }
+oauth-provider-verify = { path = "crates/oauth-provider-verify", version = "0.1.0" }
+
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["form", "json", "query", "tokio", "http1"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+hex = "0.4"
+percent-encoding = "2"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "chrono"] }
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+unicode-normalization = "0.1"
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
