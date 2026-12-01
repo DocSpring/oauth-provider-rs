@@ -201,6 +201,7 @@ pub fn redirect_allowed(registered: &[String], given: &str) -> bool {
 
 /// Where approving sends someone, for the consent page.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Destination {
     /// A website, by its host.
     Site(String),

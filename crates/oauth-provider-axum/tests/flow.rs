@@ -140,9 +140,10 @@ impl World {
                 true,
             )])
             .with_service_name("Example")
-            .with_introspection(&[&digest("rs-secret")]);
+            .with_introspection(&digest("rs-secret"), &[RESOURCE]);
         let provider = Arc::new(
             Provider::new(config, MemoryStorage::new())
+                .expect("a valid config")
                 .with_documents(SharedDocs(docs.clone()))
                 .with_clock(Arc::new(move || *c.lock().unwrap())),
         );
@@ -636,6 +637,15 @@ async fn token_requests_are_checked() {
         )
         .await;
     assert_eq!((status, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")));
+    // A failed check spends nothing: the same code still works with the right verifier.
+    let (status, _, t) = w
+        .post_form(
+            "/oauth/token",
+            form(&[("grant_type", "authorization_code"), ("code", &back["code"]), ("code_verifier", VERIFIER)]),
+            Some(basic.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{t}");
 
     let back = w.approve(&params, "user-1").await;
     w.advance(Duration::minutes(11));
@@ -710,4 +720,69 @@ async fn tokens_expire_work_only_on_their_resource_and_introspect() {
     assert_eq!(i, json!({"active": false}));
     let (status, t) = w.refresh(&id, &refresh).await;
     assert_eq!(status, StatusCode::OK, "the refresh token still works: {t}");
+}
+
+#[tokio::test]
+async fn a_refused_refresh_spends_nothing_and_scopes_and_introspection_are_scoped() {
+    let w = World::new();
+    let reg = w
+        .register(json!({"client_name": "App", "redirect_uris": ["https://app.example/cb", "http://127.0.0.1/cb"],
+            "token_endpoint_auth_method": "none"}))
+        .await;
+    let id = reg["client_id"].as_str().unwrap().to_string();
+    let challenge = pkce_challenge(VERIFIER);
+    let back = w.approve(&auth_params(&id, "https://app.example/cb", &challenge), "user-1").await;
+
+    // With two registered redirect URIs, the token request must say which one it used.
+    let body = form(&[("grant_type", "authorization_code"), ("client_id", &id), ("code", &back["code"]), ("code_verifier", VERIFIER)]);
+    let (status, _, e) = w.post_form("/oauth/token", body, None).await;
+    assert_eq!((status, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")), "{e}");
+    let (status, t) = w.exchange(&id, &back["code"], "https://app.example/cb").await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    let access = t["access_token"].as_str().unwrap().to_string();
+    let refresh = t["refresh_token"].as_str().unwrap().to_string();
+
+    // A refresh with the wrong resource, or from another client, is refused and leaves the connection alone.
+    let body = form(&[("grant_type", "refresh_token"), ("client_id", &id), ("refresh_token", &refresh),
+        ("resource", "https://other.example/mcp")]);
+    let (_, _, e) = w.post_form("/oauth/token", body, None).await;
+    assert_eq!(e["error"], "invalid_target");
+    let other = w.register(json!({"client_name": "Other", "redirect_uris": ["https://o.example/cb"], "token_endpoint_auth_method": "none"})).await;
+    let (status, _) = w.refresh(other["client_id"].as_str().unwrap(), &refresh).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(w.mcp(&access).await.0, StatusCode::OK, "the access token still works");
+    let (status, t) = w.refresh(&id, &refresh).await;
+    assert_eq!(status, StatusCode::OK, "and the refresh token still refreshes: {t}");
+    let access = t["access_token"].as_str().unwrap().to_string();
+
+    // A route that needs a scope the token lacks gets a 403 naming it.
+    let verifier = ResourceVerifier::new(w.provider.clone(), RESOURCE);
+    let grant = verifier.verify(Some(&access)).await.unwrap();
+    assert!(grant.require(&["mcp"]).is_ok());
+    let refusal = grant.require(&["mcp", "admin"]).unwrap_err();
+    let res = oauth_provider_axum::refused(&verifier, &refusal);
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let www = res.headers()[header::WWW_AUTHENTICATE].to_str().unwrap().to_string();
+    assert!(www.contains("error=\"insufficient_scope\"") && www.contains("scope=\"mcp admin\""), "{www}");
+
+    // Introspection answers only for the caller's resources.
+    let w2 = {
+        let config = Config::new(ISSUER, "https://app.example.com/oauth/authorize", RESOURCE)
+            .with_resource("https://api.example.com/")
+            .with_introspection(&digest("api-only"), &["https://api.example.com/"]);
+        Arc::new(Provider::new(config, MemoryStorage::new()).unwrap())
+    };
+    let reg = w2.register(br#"{"redirect_uris": ["https://app.example/cb"], "token_endpoint_auth_method": "none"}"#).await.unwrap();
+    let cid = reg["client_id"].as_str().unwrap();
+    let q = format!("response_type=code&client_id={cid}&code_challenge={challenge}&code_challenge_method=S256");
+    let req = w2.authorization(&oauth_provider::parse_params(&q).unwrap()).await.unwrap();
+    let to = w2.approve(&req, "user-1", &req.scopes).await.unwrap();
+    let code = query_of(&to)["code"].clone();
+    let body = format!("grant_type=authorization_code&client_id={cid}&code={code}&code_verifier={VERIFIER}");
+    let mcp_token = w2.token(body.as_bytes(), Some("application/x-www-form-urlencoded"), None).await.unwrap().access_token;
+    let i = w2
+        .introspect(format!("token={mcp_token}").as_bytes(), Some("application/x-www-form-urlencoded"), Some("Bearer api-only"))
+        .await
+        .unwrap();
+    assert_eq!(i, json!({"active": false}), "a token for the MCP resource isn't the API server's business");
 }

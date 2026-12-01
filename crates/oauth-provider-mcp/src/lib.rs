@@ -13,7 +13,7 @@
 //! # fn boot() -> Result<(), Box<dyn std::error::Error>> {
 //! let config = oauth_provider_mcp::mcp_config("https://mcp.example.com", "https://app.example.com/oauth/authorize")
 //!     .with_service_name("Example");
-//! let provider = Provider::new(config, MemoryStorage::new()).with_documents(oauth_provider_mcp::HttpDocuments::new()?);
+//! let provider = Provider::new(config, MemoryStorage::new())?.with_documents(oauth_provider_mcp::HttpDocuments::new()?);
 //! # Ok(()) }
 //! ```
 

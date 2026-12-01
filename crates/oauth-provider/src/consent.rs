@@ -16,6 +16,7 @@ use crate::names;
 
 /// Who the app is.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Verdict {
     /// A known app. `source` is the host its details come from.
     Verified {
@@ -38,6 +39,7 @@ pub enum Verdict {
 
 /// What the consent page should show.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Screen {
     /// Who the app is.
     pub verdict: Verdict,

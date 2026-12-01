@@ -12,11 +12,11 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::clients::{self, AUTH_METHODS, Client, DocumentError, Registration};
-use crate::config::Config;
+use crate::config::{Config, ConfigError};
 use crate::consent::{self, Screen};
 use crate::error::OAuthError;
 use crate::resource;
-use crate::storage::{NewCode, NewTokens, Storage, StorageError};
+use crate::storage::{Exchange, NewCode, NewTokens, Rotation, Storage, StorageError};
 use crate::token::{self, Kind};
 
 /// The parameters of an authorization request that a consent form carries through, and that signing in carries back.
@@ -51,6 +51,9 @@ impl Documents for NoDocuments {
         Err("fetching client metadata documents isn't set up".into())
     }
 }
+
+/// The most failed metadata document URLs remembered at once.
+const MAX_FAILURES: usize = 10_000;
 
 /// The time, for tests to move.
 pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
@@ -165,6 +168,7 @@ impl AuthorizationRequest {
 
 /// What the token endpoint answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Issued {
     /// The access token.
     pub access_token: String,
@@ -207,8 +211,23 @@ pub struct Verified {
     pub family_id: Option<String>,
 }
 
+impl Verified {
+    /// Whether the grant has every scope in `needed`; if not, the refusal for a 403 that names them.
+    ///
+    /// # Errors
+    /// `Refusal::InsufficientScope` naming every scope needed.
+    pub fn require(&self, needed: &[&str]) -> Result<(), Refusal> {
+        if needed.iter().all(|n| self.scopes.iter().any(|s| s == n)) {
+            Ok(())
+        } else {
+            Err(Refusal::InsufficientScope { scope: needed.join(" ") })
+        }
+    }
+}
+
 /// Why a bearer token was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Refusal {
     /// No `Authorization: Bearer` header.
     Missing,
@@ -217,6 +236,12 @@ pub enum Refusal {
     /// The token couldn't be checked: storage or the introspection endpoint failed. A 503, not a 401, so clients
     /// retry instead of throwing their tokens away.
     Unavailable(String),
+    /// A live token without the scopes this request needs: a 403, whose challenge names them so the client can ask
+    /// the person for more (the MCP spec's step-up authorization).
+    InsufficientScope {
+        /// The scopes needed, space-separated.
+        scope: String,
+    },
 }
 
 /// Verifies bearer tokens for one resource: in the same process (`ResourceVerifier`) or over the network
@@ -269,6 +294,10 @@ pub fn challenge(resource: &str, scopes: &[String], refusal: &Refusal) -> String
     let scope = scopes.join(" ");
     let clean = |s: &str| s.replace(['"', '\\'], "");
     match refusal {
+        Refusal::InsufficientScope { scope: needed } => format!(
+            "Bearer resource_metadata=\"{metadata}\", scope=\"{}\", error=\"insufficient_scope\"",
+            clean(needed)
+        ),
         Refusal::Missing | Refusal::Unavailable(_) => {
             format!("Bearer resource_metadata=\"{metadata}\", scope=\"{scope}\"")
         }
@@ -304,14 +333,18 @@ pub struct Provider<S: Storage> {
 
 impl<S: Storage> Provider<S> {
     /// A server with this setup and storage, which fetches no metadata documents until `with_documents`.
-    pub fn new(config: Config, storage: S) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// A mistake in the setup (`Config::validate`).
+    pub fn new(config: Config, storage: S) -> Result<Self, ConfigError> {
+        config.validate()?;
+        Ok(Self {
             config,
             storage,
             documents: Arc::new(NoDocuments),
             clock: Arc::new(Utc::now),
             failures: Mutex::new(HashMap::new()),
-        }
+        })
     }
 
     /// Fetches client metadata documents through `documents`.
@@ -370,7 +403,6 @@ impl<S: Storage> Provider<S> {
         }
         if let Some(i) = &c.introspection_endpoint {
             m["introspection_endpoint"] = json!(i);
-            m["introspection_endpoint_auth_methods_supported"] = json!(["bearer"]);
         }
         if let Some(d) = &c.service_documentation {
             m["service_documentation"] = json!(d);
@@ -455,9 +487,13 @@ impl<S: Storage> Provider<S> {
 
     fn remember_failure(&self, url: &str, now: DateTime<Utc>) {
         let mut map = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.len() > 10_000 {
+        if map.len() >= MAX_FAILURES {
             let retry = self.config.lifetimes.document_retry;
             map.retain(|_, at| now - *at < retry);
+            if map.len() >= MAX_FAILURES {
+                // Flooded within the retry window: forget them all rather than grow without bound.
+                map.clear();
+            }
         }
         map.insert(url.to_string(), now);
     }
@@ -660,6 +696,7 @@ impl<S: Storage> Provider<S> {
         self.storage
             .insert_code(&NewCode {
                 code_hash: token::digest(&code),
+                family_id: uuid::Uuid::new_v4().to_string(),
                 client_id: req.client.client_id.clone(),
                 subject: subject.to_string(),
                 redirect_uri: req.redirect_uri.clone(),
@@ -776,37 +813,29 @@ impl<S: Storage> Provider<S> {
         }
     }
 
-    async fn issue(
-        &self,
-        family_id: String,
-        code_hash: Option<String>,
-        client_id: &str,
-        subject: &str,
-        resource: &str,
-        scope: &str,
-    ) -> Result<Issued, OAuthError> {
+    /// A new pair of tokens for a family, and the token endpoint's answer for it.
+    fn new_tokens(&self, family_id: &str, client_id: &str, subject: &str, resource: &str, scope: &str) -> (NewTokens, Issued) {
         let now = self.now();
         let l = &self.config.lifetimes;
         let access_token = self.config.prefixes.new_access();
         let refresh_token = self.config.prefixes.new_refresh();
-        self.storage
-            .insert_tokens(&NewTokens {
-                family_id,
-                code_hash,
-                client_id: client_id.to_string(),
-                subject: subject.to_string(),
-                access_hash: token::digest(&access_token),
-                refresh_hash: token::digest(&refresh_token),
-                resource: resource.to_string(),
-                scope: scope.to_string(),
-                created_at: now,
-                access_expires_at: now + l.access,
-                refresh_expires_at: now + l.refresh,
-            })
-            .await?;
-        Ok(Issued { access_token, refresh_token, expires_in: l.access.num_seconds(), scope: scope.to_string() })
+        let stored = NewTokens {
+            family_id: family_id.to_string(),
+            client_id: client_id.to_string(),
+            subject: subject.to_string(),
+            access_hash: token::digest(&access_token),
+            refresh_hash: token::digest(&refresh_token),
+            resource: resource.to_string(),
+            scope: scope.to_string(),
+            created_at: now,
+            access_expires_at: now + l.access,
+            refresh_expires_at: now + l.refresh,
+        };
+        (stored, Issued { access_token, refresh_token, expires_in: l.access.num_seconds(), scope: scope.to_string() })
     }
 
+    /// The `authorization_code` grant. Every check runs before anything changes, so a failed exchange leaves the code
+    /// for the app to retry; then `exchange_code` spends the code and stores its tokens in one step.
     async fn redeem_code(
         &self,
         client: &Client,
@@ -817,25 +846,36 @@ impl<S: Storage> Provider<S> {
     ) -> Result<Issued, OAuthError> {
         let now = self.now();
         let unknown = || OAuthError::invalid_grant("The authorization code is unknown or expired.");
+        let replayed = || {
+            OAuthError::invalid_grant(
+                "The authorization code was already used, so the tokens issued for it are revoked. Connect again.",
+            )
+        };
         let code_hash = token::digest(code);
-        let Some(consumed) = self.storage.consume_code(&code_hash, now).await? else { return Err(unknown()) };
-        let c = consumed.code;
+        let Some(c) = self.storage.code(&code_hash).await? else { return Err(unknown()) };
         if c.client_id != client.client_id {
             return Err(unknown());
         }
-        if consumed.was_used {
+        let (tokens, issued) = self.new_tokens(&c.family_id, &client.client_id, &c.subject, &c.resource, &c.scope);
+        if c.used {
             // A code used twice: whoever has it now may not be the app, so the tokens it got are revoked (OAuth 2.1,
-            // section 4.1.3).
-            self.storage.revoke_code_families(&code_hash, now).await?;
-            return Err(OAuthError::invalid_grant(
-                "The authorization code was already used, so the tokens issued for it are revoked. Connect again.",
-            ));
+            // section 4.1.3). `exchange_code` does that for a used code.
+            self.storage.exchange_code(&code_hash, now, &tokens).await?;
+            return Err(replayed());
         }
         if c.expires_at < now {
             return Err(unknown());
         }
-        if redirect_uri.is_some_and(|r| r != c.redirect_uri) {
-            return Err(OAuthError::invalid_grant("redirect_uri isn't the one the authorization request used."));
+        // RFC 6749, section 4.1.3: required when the authorization request had one. Every request here has one (it's
+        // filled in for an app with a single redirect URI), so it's required unless the app has only one.
+        match redirect_uri {
+            Some(r) if r != c.redirect_uri => {
+                return Err(OAuthError::invalid_grant("redirect_uri isn't the one the authorization request used."));
+            }
+            None if client.redirect_uris.len() != 1 => {
+                return Err(OAuthError::invalid_request("redirect_uri is required."));
+            }
+            _ => {}
         }
         if resource.is_some_and(|r| !resource::same(r, &c.resource)) {
             return Err(OAuthError::bad("invalid_target", "resource isn't the one the authorization request was for."));
@@ -848,10 +888,16 @@ impl<S: Storage> Provider<S> {
         if !token::pkce_matches(verifier, &c.code_challenge) {
             return Err(OAuthError::invalid_grant("code_verifier doesn't match the code_challenge."));
         }
-        let family = uuid::Uuid::new_v4().to_string();
-        self.issue(family, Some(code_hash), &client.client_id, &c.subject, &c.resource, &c.scope).await
+        match self.storage.exchange_code(&code_hash, now, &tokens).await? {
+            Exchange::Issued => Ok(issued),
+            Exchange::Replayed => Err(replayed()),
+            Exchange::Unknown => Err(unknown()),
+        }
     }
 
+    /// The `refresh_token` grant. The client and resource are checked before anything changes, so a refresh token
+    /// sent by the wrong client, or with the wrong resource, stays live; then `rotate` spends it and stores its
+    /// successor in one step.
     async fn refresh(
         &self,
         client: &Client,
@@ -860,30 +906,30 @@ impl<S: Storage> Provider<S> {
     ) -> Result<Issued, OAuthError> {
         let now = self.now();
         let gone = || OAuthError::invalid_grant("The refresh token is unknown, expired or revoked. Connect again.");
+        let reused = || {
+            OAuthError::invalid_grant(
+                "The refresh token was already used, so every token from this connection is revoked. Connect again.",
+            )
+        };
         if self.config.prefixes.kind(refresh_token) != Kind::Refresh {
             return Err(gone());
         }
-        let Some(t) = self.storage.rotate_refresh(&token::digest(refresh_token), now).await? else {
-            return Err(gone());
-        };
+        let refresh_hash = token::digest(refresh_token);
+        let Some(t) = self.storage.refresh_tokens(&refresh_hash).await? else { return Err(gone()) };
         if t.client_id != client.client_id {
-            return Err(gone());
-        }
-        if t.refreshed_at.is_some() {
-            // Presented again after it was used: it may have leaked (RFC 9700, section 4.14.2), and nobody can tell
-            // whether the app or someone else holds its successor, so the whole connection goes.
-            self.storage.revoke_family(&t.family_id, now).await?;
-            return Err(OAuthError::invalid_grant(
-                "The refresh token was already used, so every token from this connection is revoked. Connect again.",
-            ));
-        }
-        if t.revoked_at.is_some() || t.refresh_expires_at < now {
             return Err(gone());
         }
         if resource.is_some_and(|r| !resource::same(r, &t.resource)) {
             return Err(OAuthError::bad("invalid_target", "resource isn't the one the token was issued for."));
         }
-        self.issue(t.family_id, None, &client.client_id, &t.subject, &t.resource, &t.scope).await
+        let (successor, issued) = self.new_tokens(&t.family_id, &client.client_id, &t.subject, &t.resource, &t.scope);
+        // A refresh token presented again after it was used may have leaked (RFC 9700, section 4.14.2), and nobody can
+        // tell whether the app or someone else holds its successor, so `rotate` revokes the whole connection.
+        match self.storage.rotate(&refresh_hash, now, &successor).await? {
+            Rotation::Rotated => Ok(issued),
+            Rotation::Reused => Err(reused()),
+            Rotation::Dead | Rotation::Unknown => Err(gone()),
+        }
     }
 
     /// Token revocation (RFC 7009): revokes the whole connection of an access or refresh token the client holds. A
@@ -918,12 +964,12 @@ impl<S: Storage> Provider<S> {
     ) -> Result<Value, OAuthError> {
         let secret = bearer(authorization).unwrap_or_default();
         let given = token::digest(secret);
-        let allowed = !secret.is_empty()
-            && self.config.introspection_endpoint.is_some()
-            && self.config.introspection_secret_hashes.iter().any(|h| token::digests_match(h, &given));
-        if !allowed {
-            return Err(OAuthError::invalid_client("Send a resource server's introspection secret as a bearer token."));
-        }
+        let caller = (!secret.is_empty() && self.config.introspection_endpoint.is_some())
+            .then(|| self.config.introspection.iter().find(|c| token::digests_match(&c.secret_hash, &given)))
+            .flatten();
+        let Some(caller) = caller else {
+            return Err(OAuthError::unauthorized_bearer("Send a resource server's introspection secret as a bearer token."));
+        };
         let form = content_type
             .and_then(|v| v.split(';').next())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"));
@@ -941,6 +987,10 @@ impl<S: Storage> Provider<S> {
         let Some(a) = self.storage.access(&token::digest(token), self.now()).await? else {
             return Ok(json!({"active": false}));
         };
+        // A resource server learns only about tokens for its own resources (RFC 7662, section 4).
+        if !caller.resources.iter().any(|r| resource::same(&a.resource, r)) {
+            return Ok(json!({"active": false}));
+        }
         Ok(json!({
             "active": true,
             "scope": a.scope,

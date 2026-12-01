@@ -13,12 +13,14 @@ pub struct OAuthError {
     pub error: &'static str,
     /// A sentence saying why.
     pub description: String,
+    /// The `WWW-Authenticate` header to send with a 401, if any.
+    pub challenge: Option<String>,
 }
 
 impl OAuthError {
     /// A 400 with this code.
     pub fn bad(error: &'static str, description: impl Into<String>) -> Self {
-        Self { status: 400, error, description: description.into() }
+        Self { status: 400, error, description: description.into(), challenge: None }
     }
 
     /// `invalid_request`.
@@ -31,9 +33,24 @@ impl OAuthError {
         Self::bad("invalid_grant", description)
     }
 
-    /// `invalid_client`, a 401: the response carries `WWW-Authenticate: Basic`.
+    /// `invalid_client`, a 401 with `WWW-Authenticate: Basic` (the token and revocation endpoints).
     pub fn invalid_client(description: impl Into<String>) -> Self {
-        Self { status: 401, error: "invalid_client", description: description.into() }
+        Self {
+            status: 401,
+            error: "invalid_client",
+            description: description.into(),
+            challenge: Some("Basic realm=\"oauth\"".into()),
+        }
+    }
+
+    /// A 401 for a missing or wrong bearer secret (the introspection endpoint).
+    pub fn unauthorized_bearer(description: impl Into<String>) -> Self {
+        Self {
+            status: 401,
+            error: "invalid_token",
+            description: description.into(),
+            challenge: Some("Bearer error=\"invalid_token\"".into()),
+        }
     }
 
     /// `server_error`, a 500.
@@ -43,6 +60,7 @@ impl OAuthError {
             status: 500,
             error: "server_error",
             description: "Something went wrong on the server. Try again.".into(),
+            challenge: None,
         }
     }
 

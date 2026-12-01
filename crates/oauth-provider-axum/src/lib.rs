@@ -55,8 +55,8 @@ fn json_response(status: StatusCode, v: &Value) -> Response {
 fn oauth_error(e: &OAuthError) -> Response {
     let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
     let mut res = json_response(status, &e.body());
-    if e.error == "invalid_client" {
-        res.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"oauth\""));
+    if let Some(v) = e.challenge.as_deref().and_then(|c| HeaderValue::from_str(c).ok()) {
+        res.headers_mut().insert(header::WWW_AUTHENTICATE, v);
     }
     res
 }
@@ -83,14 +83,14 @@ fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
 /// and registration, token, revocation and introspection at the paths of the URLs in the `Config`.
 pub fn endpoints<S: Storage>(provider: Arc<Provider<S>>) -> Router {
     let c = provider.config();
+    let metadata = || {
+        get(|State(p): State<Arc<Provider<S>>>| async move {
+            json_response(StatusCode::OK, &p.authorization_server_metadata())
+        })
+        .options(preflight)
+    };
     let mut r: Router<Arc<Provider<S>>> = Router::new()
-        .route(
-            "/.well-known/oauth-authorization-server",
-            get(|State(p): State<Arc<Provider<S>>>| async move {
-                json_response(StatusCode::OK, &p.authorization_server_metadata())
-            })
-            .options(preflight),
-        )
+        .route("/.well-known/oauth-authorization-server", metadata())
         .route(&path_of(&c.token_endpoint), post(token::<S>).options(preflight))
         .route(&path_of(&c.revocation_endpoint), post(revoke::<S>).options(preflight));
     let mut metadata_paths: Vec<(String, String)> = vec![];
@@ -110,6 +110,12 @@ pub fn endpoints<S: Storage>(provider: Arc<Provider<S>>) -> Router {
             })
             .options(preflight),
         );
+    }
+    // RFC 8414, section 3: an issuer with a path has its metadata at the well-known path followed by that path.
+    let issuer_path = path_of(&c.issuer);
+    let issuer_path = issuer_path.trim_end_matches('/');
+    if !issuer_path.is_empty() {
+        r = r.route(&format!("/.well-known/oauth-authorization-server{issuer_path}"), metadata());
     }
     if let Some(reg) = &c.registration_endpoint {
         r = r.route(&path_of(reg), post(register::<S>).options(preflight));
@@ -168,6 +174,7 @@ pub struct Viewer {
 
 /// What the consent page needs: the app, what to say about it, and the fields its form must post back.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ConsentPage {
     /// The app asking to connect.
     pub client: Client,
@@ -191,6 +198,7 @@ pub struct ConsentPage {
 
 /// What the person decided, from the consent form.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Decision {
     /// Approved: issue a code for `subject` with `scopes`. `None` grants what the app asked for; your app may narrow
     /// them or add its own (`org:acme`).
@@ -227,6 +235,12 @@ pub trait AuthorizeApp: Send + Sync + 'static {
     /// Reads the consent form's decision: checks your CSRF token and that the person is still signed in recently
     /// enough, and clears any `just_signed_up` marker for this app (`form["client_id"]`).
     async fn decision(&self, parts: &mut Parts, form: &HashMap<String, String>) -> Decision;
+
+    /// Adjusts the redirect back to the app after an approval or a cancel, before it's sent: clear a cookie (the
+    /// `just_signed_up` marker), log the connection. The default sends it as it is.
+    async fn finish(&self, _parts: &mut Parts, _client: &Client, _approved: bool, response: Response) -> Response {
+        response
+    }
 }
 
 struct AuthorizeState<S: Storage, A: AuthorizeApp> {
@@ -341,14 +355,14 @@ async fn authorize_decision<S: Storage, A: AuthorizeApp>(
         Decision::Approve { subject, scopes } => {
             let scopes = scopes.unwrap_or_else(|| req.scopes.clone());
             match st.provider.approve(&req, &subject, &scopes).await {
-                Ok(to) => see_other(&to),
+                Ok(to) => st.app.finish(&mut parts, &req.client, true, see_other(&to)).await,
                 Err(_) => {
                     let msg = "Something went wrong on the server. Try connecting again.";
                     page_headers(st.app.error_page(&mut parts, StatusCode::INTERNAL_SERVER_ERROR, msg).await)
                 }
             }
         }
-        Decision::Deny => see_other(&st.provider.deny(&req)),
+        Decision::Deny => st.app.finish(&mut parts, &req.client, false, see_other(&st.provider.deny(&req))).await,
         Decision::Respond(res) => res,
     }
 }
@@ -367,25 +381,27 @@ impl<S: Send + Sync> FromRequestParts<S> for Authorized {
     }
 }
 
-/// The 401 or 503 for a refused bearer token.
+/// The response for a refused bearer token: a 401 for a missing or dead token, a 403 for missing scopes, and a 503
+/// when the token couldn't be checked. The 401 and 403 carry the verifier's `WWW-Authenticate` challenge.
 pub fn refused(verifier: &dyn Verify, refusal: &Refusal) -> Response {
-    if let Refusal::Unavailable(why) = refusal {
-        let mut res = (
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(json!({"error": "temporarily_unavailable",
-            "error_description": why})),
-        )
-            .into_response();
-        res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-        return res;
-    }
-    let body = match refusal {
-        Refusal::Missing => json!({"error": "unauthorized", "error_description": "This needs an access token."}),
-        Refusal::Invalid(why) | Refusal::Unavailable(why) => {
-            json!({"error": "invalid_token", "error_description": why})
+    let (status, body) = match refusal {
+        Refusal::Unavailable(why) => {
+            let body = json!({"error": "temporarily_unavailable", "error_description": why});
+            let mut res = (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+            res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            return res;
         }
+        Refusal::Missing => {
+            (StatusCode::UNAUTHORIZED, json!({"error": "unauthorized", "error_description": "This needs an access token."}))
+        }
+        Refusal::InsufficientScope { scope } => (
+            StatusCode::FORBIDDEN,
+            json!({"error": "insufficient_scope", "error_description": format!("This needs the scopes: {scope}.")}),
+        ),
+        Refusal::Invalid(why) => (StatusCode::UNAUTHORIZED, json!({"error": "invalid_token", "error_description": why})),
+        _ => (StatusCode::UNAUTHORIZED, json!({"error": "invalid_token"})),
     };
-    let mut res = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
+    let mut res = (status, axum::Json(body)).into_response();
     if let Ok(v) = HeaderValue::from_str(&verifier.challenge(refusal)) {
         res.headers_mut().insert(header::WWW_AUTHENTICATE, v);
     }

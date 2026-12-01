@@ -14,6 +14,7 @@ async fn sqlite_storage_conforms() {
                 .filename(path)
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
+                .busy_timeout(std::time::Duration::from_secs(30))
                 .foreign_keys(true);
             let pool = SqlitePoolOptions::new().max_connections(4).connect_with(options).await.expect("open");
             let storage = SqliteStorage::new(pool);

@@ -1,26 +1,22 @@
 //! An in-memory `Storage`: for tests, examples and single-process prototypes. Everything is lost when the process
-//! exits. It's the reference for what the conformance suite expects.
+//! exits. One lock guards everything, so every method is atomic. It's the reference for what the conformance suite
+//! expects.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 
-use crate::clients::{Client, Registration};
+use crate::clients::Client;
 use crate::storage::{
-    Access, Code, Connection, Consumed, NewCode, NewTokens, Result, Storage, StorageError, Swept, Tokens,
+    Access, Code, Connection, Exchange, NewCode, NewTokens, Result, Rotation, Storage, StorageError, Swept, Tokens,
 };
-
-#[derive(Debug, Clone)]
-struct CodeRow {
-    code: Code,
-    used_at: Option<DateTime<Utc>>,
-}
 
 #[derive(Debug, Clone)]
 struct TokenRow {
     t: NewTokens,
+    code_hash: Option<String>,
     refreshed_at: Option<DateTime<Utc>>,
     revoked_at: Option<DateTime<Utc>>,
     last_used_at: Option<DateTime<Utc>>,
@@ -29,8 +25,39 @@ struct TokenRow {
 #[derive(Debug, Default)]
 struct State {
     clients: HashMap<String, Client>,
-    codes: HashMap<String, CodeRow>,
+    codes: HashMap<String, Code>,
     tokens: Vec<TokenRow>,
+    revoked_families: HashSet<String>,
+}
+
+impl State {
+    fn revoke_family(&mut self, family_id: &str, at: DateTime<Utc>) -> u64 {
+        self.revoked_families.insert(family_id.to_string());
+        let mut n = 0;
+        for r in self.tokens.iter_mut().filter(|r| r.revoked_at.is_none() && r.t.family_id == family_id) {
+            r.revoked_at = Some(at);
+            n += 1;
+        }
+        n
+    }
+
+    fn push(&mut self, t: &NewTokens, code_hash: Option<String>) {
+        self.tokens.push(TokenRow { t: t.clone(), code_hash, refreshed_at: None, revoked_at: None, last_used_at: None });
+    }
+
+    fn disconnect(&mut self, at: DateTime<Utc>, pick: impl Fn(&str, &str) -> bool) -> u64 {
+        for c in self.codes.values_mut().filter(|c| pick(&c.subject, &c.client_id)) {
+            c.used = true;
+        }
+        let families: HashSet<String> = self
+            .tokens
+            .iter()
+            .filter(|r| pick(&r.t.subject, &r.t.client_id))
+            .map(|r| r.t.family_id.clone())
+            .chain(self.codes.values().filter(|c| pick(&c.subject, &c.client_id)).map(|c| c.family_id.clone()))
+            .collect();
+        families.iter().map(|f| self.revoke_family(f, at)).sum()
+    }
 }
 
 /// An in-memory `Storage`.
@@ -49,15 +76,6 @@ impl MemoryStorage {
     fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         f(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner))
     }
-}
-
-fn revoke(rows: &mut [TokenRow], at: DateTime<Utc>, pick: impl Fn(&TokenRow) -> bool) -> u64 {
-    let mut n = 0;
-    for r in rows.iter_mut().filter(|r| r.revoked_at.is_none() && pick(r)) {
-        r.revoked_at = Some(at);
-        n += 1;
-    }
-    n
 }
 
 #[async_trait]
@@ -100,9 +118,11 @@ impl Storage for MemoryStorage {
 
     async fn insert_code(&self, code: &NewCode) -> Result<()> {
         self.with(|s| {
-            let row = CodeRow {
-                code: Code {
+            s.codes.insert(
+                code.code_hash.clone(),
+                Code {
                     code_hash: code.code_hash.clone(),
+                    family_id: code.family_id.clone(),
                     client_id: code.client_id.clone(),
                     subject: code.subject.clone(),
                     redirect_uri: code.redirect_uri.clone(),
@@ -110,72 +130,78 @@ impl Storage for MemoryStorage {
                     resource: code.resource.clone(),
                     scope: code.scope.clone(),
                     expires_at: code.expires_at,
+                    used: false,
                 },
-                used_at: None,
-            };
-            s.codes.insert(code.code_hash.clone(), row);
+            );
         });
         Ok(())
     }
 
-    async fn consume_code(&self, code_hash: &str, at: DateTime<Utc>) -> Result<Option<Consumed>> {
+    async fn code(&self, code_hash: &str) -> Result<Option<Code>> {
+        Ok(self.with(|s| s.codes.get(code_hash).cloned()))
+    }
+
+    async fn exchange_code(&self, code_hash: &str, at: DateTime<Utc>, tokens: &NewTokens) -> Result<Exchange> {
         Ok(self.with(|s| {
-            let row = s.codes.get_mut(code_hash)?;
-            let was_used = row.used_at.is_some();
-            row.used_at.get_or_insert(at);
-            Some(Consumed { code: row.code.clone(), was_used })
+            let Some(code) = s.codes.get_mut(code_hash) else { return Exchange::Unknown };
+            let was_used = code.used;
+            code.used = true;
+            let family = code.family_id.clone();
+            if was_used || s.revoked_families.contains(&family) {
+                s.revoke_family(&family, at);
+                return Exchange::Replayed;
+            }
+            s.push(&NewTokens { family_id: family, ..tokens.clone() }, Some(code_hash.to_string()));
+            Exchange::Issued
         }))
     }
 
-    async fn insert_tokens(&self, tokens: &NewTokens) -> Result<()> {
-        self.with(|s| {
-            s.tokens.push(TokenRow { t: tokens.clone(), refreshed_at: None, revoked_at: None, last_used_at: None });
-        });
-        Ok(())
+    async fn refresh_tokens(&self, refresh_hash: &str) -> Result<Option<Tokens>> {
+        Ok(self.with(|s| {
+            s.tokens.iter().find(|r| r.t.refresh_hash == refresh_hash).map(|r| Tokens {
+                family_id: r.t.family_id.clone(),
+                client_id: r.t.client_id.clone(),
+                subject: r.t.subject.clone(),
+                resource: r.t.resource.clone(),
+                scope: r.t.scope.clone(),
+                refresh_expires_at: r.t.refresh_expires_at,
+                refreshed_at: r.refreshed_at,
+                revoked_at: r.revoked_at,
+            })
+        }))
     }
 
-    async fn rotate_refresh(&self, refresh_hash: &str, at: DateTime<Utc>) -> Result<Option<Tokens>> {
+    async fn rotate(&self, refresh_hash: &str, at: DateTime<Utc>, successor: &NewTokens) -> Result<Rotation> {
         Ok(self.with(|s| {
-            let row = s.tokens.iter_mut().find(|r| r.t.refresh_hash == refresh_hash)?;
-            let before = Tokens {
-                family_id: row.t.family_id.clone(),
-                client_id: row.t.client_id.clone(),
-                subject: row.t.subject.clone(),
-                resource: row.t.resource.clone(),
-                scope: row.t.scope.clone(),
-                refresh_expires_at: row.t.refresh_expires_at,
-                refreshed_at: row.refreshed_at,
-                revoked_at: row.revoked_at,
+            let Some(i) = s.tokens.iter().position(|r| r.t.refresh_hash == refresh_hash) else {
+                return Rotation::Unknown;
             };
-            row.refreshed_at.get_or_insert(at);
-            row.revoked_at.get_or_insert(at);
-            Some(before)
+            let family = s.tokens[i].t.family_id.clone();
+            if s.tokens[i].refreshed_at.is_some() {
+                s.revoke_family(&family, at);
+                return Rotation::Reused;
+            }
+            let r = &s.tokens[i];
+            if r.revoked_at.is_some() || r.t.refresh_expires_at <= at || s.revoked_families.contains(&family) {
+                return Rotation::Dead;
+            }
+            let r = &mut s.tokens[i];
+            r.refreshed_at = Some(at);
+            r.revoked_at = Some(at);
+            s.push(&NewTokens { family_id: family, ..successor.clone() }, None);
+            Rotation::Rotated
         }))
     }
 
     async fn revoke_family(&self, family_id: &str, at: DateTime<Utc>) -> Result<u64> {
-        Ok(self.with(|s| revoke(&mut s.tokens, at, |r| r.t.family_id == family_id)))
-    }
-
-    async fn revoke_code_families(&self, code_hash: &str, at: DateTime<Utc>) -> Result<u64> {
-        Ok(self.with(|s| {
-            let families: Vec<String> = s
-                .tokens
-                .iter()
-                .filter(|r| r.t.code_hash.as_deref() == Some(code_hash))
-                .map(|r| r.t.family_id.clone())
-                .collect();
-            revoke(&mut s.tokens, at, |r| families.contains(&r.t.family_id))
-        }))
+        Ok(self.with(|s| s.revoke_family(family_id, at)))
     }
 
     async fn family_of(&self, token_hash: &str, client_id: &str) -> Result<Option<String>> {
         Ok(self.with(|s| {
             s.tokens
                 .iter()
-                .find(|r| {
-                    (r.t.access_hash == token_hash || r.t.refresh_hash == token_hash) && r.t.client_id == client_id
-                })
+                .find(|r| (r.t.access_hash == token_hash || r.t.refresh_hash == token_hash) && r.t.client_id == client_id)
                 .map(|r| r.t.family_id.clone())
         }))
     }
@@ -202,14 +228,15 @@ impl Storage for MemoryStorage {
 
     async fn connections(&self, subject: &str, at: DateTime<Utc>) -> Result<Vec<Connection>> {
         Ok(self.with(|s| {
-            let live: Vec<&str> = s
+            let live: HashSet<&str> = s
                 .tokens
                 .iter()
                 .filter(|r| r.t.subject == subject && r.revoked_at.is_none() && r.t.refresh_expires_at > at)
                 .map(|r| r.t.family_id.as_str())
                 .collect();
-            let mut by_client: HashMap<&str, (DateTime<Utc>, DateTime<Utc>, Option<DateTime<Utc>>)> = HashMap::new();
-            for r in s.tokens.iter().filter(|r| r.t.subject == subject && live.contains(&r.t.family_id.as_str())) {
+            type Agg = (DateTime<Utc>, DateTime<Utc>, Option<DateTime<Utc>>);
+            let mut by_client: HashMap<&str, Agg> = HashMap::new();
+            for r in s.tokens.iter().filter(|r| r.t.subject == subject && live.contains(r.t.family_id.as_str())) {
                 let e = by_client.entry(r.t.client_id.as_str()).or_insert((r.t.created_at, r.t.created_at, None));
                 e.0 = e.0.min(r.t.created_at);
                 e.1 = e.1.max(r.t.created_at);
@@ -219,10 +246,7 @@ impl Storage for MemoryStorage {
                 .into_iter()
                 .map(|(client_id, (first, latest, used))| {
                     let name = s.clients.get(client_id).map_or_else(|| client_id.to_string(), |c| c.name.clone());
-                    (
-                        latest,
-                        Connection { client_id: client_id.to_string(), name, connected_at: first, last_used_at: used },
-                    )
+                    (latest, Connection { client_id: client_id.to_string(), name, connected_at: first, last_used_at: used })
                 })
                 .collect();
             out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.client_id.cmp(&b.1.client_id)));
@@ -231,21 +255,11 @@ impl Storage for MemoryStorage {
     }
 
     async fn disconnect(&self, subject: &str, client_id: &str, at: DateTime<Utc>) -> Result<u64> {
-        Ok(self.with(|s| {
-            for c in s.codes.values_mut().filter(|c| c.code.subject == subject && c.code.client_id == client_id) {
-                c.used_at.get_or_insert(at);
-            }
-            revoke(&mut s.tokens, at, |r| r.t.subject == subject && r.t.client_id == client_id)
-        }))
+        Ok(self.with(|s| s.disconnect(at, |sub, cid| sub == subject && cid == client_id)))
     }
 
     async fn disconnect_all(&self, subject: &str, at: DateTime<Utc>) -> Result<u64> {
-        Ok(self.with(|s| {
-            for c in s.codes.values_mut().filter(|c| c.code.subject == subject) {
-                c.used_at.get_or_insert(at);
-            }
-            revoke(&mut s.tokens, at, |r| r.t.subject == subject)
-        }))
+        Ok(self.with(|s| s.disconnect(at, |sub, _| sub == subject)))
     }
 
     async fn sweep(&self, before: DateTime<Utc>) -> Result<Swept> {
@@ -253,16 +267,23 @@ impl Storage for MemoryStorage {
             let n = s.tokens.len();
             s.tokens.retain(|r| r.t.refresh_expires_at >= before);
             let tokens = (n - s.tokens.len()) as u64;
+            let live_codes: HashSet<String> =
+                s.tokens.iter().filter(|r| r.revoked_at.is_none()).filter_map(|r| r.code_hash.clone()).collect();
             let n = s.codes.len();
-            let live_codes: Vec<String> =
-                s.tokens.iter().filter(|r| r.revoked_at.is_none()).filter_map(|r| r.t.code_hash.clone()).collect();
-            s.codes.retain(|h, c| c.code.expires_at >= before || live_codes.contains(h));
+            s.codes.retain(|h, c| c.expires_at >= before || live_codes.contains(h));
             let codes = (n - s.codes.len()) as u64;
             let n = s.clients.len();
-            s.clients.retain(|_, c| {
-                !(c.registration == Registration::Dynamic && c.last_connected_at.is_none() && c.created_at < before)
-            });
+            s.clients.retain(|_, c| !(c.last_connected_at.is_none() && c.created_at < before));
             let clients = (n - s.clients.len()) as u64;
+            let families: HashSet<&str> = s
+                .tokens
+                .iter()
+                .map(|r| r.t.family_id.as_str())
+                .chain(s.codes.values().map(|c| c.family_id.as_str()))
+                .collect();
+            let keep: HashSet<String> =
+                s.revoked_families.iter().filter(|f| families.contains(f.as_str())).cloned().collect();
+            s.revoked_families = keep;
             Swept { codes, tokens, clients }
         }))
     }

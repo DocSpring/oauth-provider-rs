@@ -77,7 +77,7 @@ impl AuthorizeApp for DemoPages {
 async fn main() {
     let resource = format!("{ORIGIN}/mcp");
     let config = Config::new(ORIGIN, &format!("{ORIGIN}/oauth/authorize"), &resource).with_service_name("Demo");
-    let provider = Arc::new(Provider::new(config, MemoryStorage::new()));
+    let provider = Arc::new(Provider::new(config, MemoryStorage::new()).expect("a valid config"));
     let verifier: Arc<dyn Verify> = Arc::new(ResourceVerifier::new(provider.clone(), &resource));
     let mcp = Router::new()
         .route("/mcp", get(|Authorized(v): Authorized| async move { format!("Hello, {}. Scopes: {:?}\n", v.subject, v.scopes) }))

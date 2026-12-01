@@ -22,7 +22,6 @@ url.workspace = true
 [dev-dependencies]
 base64.workspace = true
 chrono.workspace = true
-oauth-provider = { workspace = true, features = ["memory"] }
 tokio.workspace = true
 tower.workspace = true
 

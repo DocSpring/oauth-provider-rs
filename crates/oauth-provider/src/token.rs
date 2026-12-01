@@ -60,6 +60,7 @@ impl Default for Prefixes {
 
 /// What a bearer token is, from its shape alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// An access token.
     Access,

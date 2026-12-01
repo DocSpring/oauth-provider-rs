@@ -2,9 +2,24 @@
 //! lifetimes, and the apps it recognises.
 
 use chrono::Duration;
+use url::Url;
 
 use crate::clients::KnownClient;
 use crate::token::Prefixes;
+
+/// A resource server that may use the introspection endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntrospectionClient {
+    /// The digest of the secret it presents as a bearer token.
+    pub secret_hash: String,
+    /// The resources whose tokens it may introspect.
+    pub resources: Vec<String>,
+}
+
+/// A mistake in the setup.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("oauth-provider config: {0}")]
+pub struct ConfigError(pub String);
 
 /// How long things last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +51,7 @@ impl Default for Lifetimes {
 
 /// The server's setup. Build it with `Config::new` and the `with_*` methods.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Config {
     /// The issuer (RFC 8414): an https URL with no query or fragment, such as `https://mcp.example.com`. The `iss` in
     /// every authorization response (RFC 9207).
@@ -51,8 +67,8 @@ pub struct Config {
     pub revocation_endpoint: String,
     /// `<issuer>/oauth/introspect` when introspection is on (`with_introspection`).
     pub introspection_endpoint: Option<String>,
-    /// The digests of the secrets resource servers present to the introspection endpoint.
-    pub introspection_secret_hashes: Vec<String>,
+    /// The resource servers that may use the introspection endpoint.
+    pub introspection: Vec<IntrospectionClient>,
     /// The resources tokens can be issued for (RFC 8707). The first is used when a request names none.
     pub resources: Vec<String>,
     /// The scopes a client may ask for. The first is used when a request names none.
@@ -87,7 +103,7 @@ impl Config {
             registration_endpoint: Some(format!("{issuer}/oauth/register")),
             revocation_endpoint: format!("{issuer}/oauth/revoke"),
             introspection_endpoint: None,
-            introspection_secret_hashes: vec![],
+            introspection: vec![],
             authorization_endpoint: authorization_endpoint.to_string(),
             resources: vec![resource.to_string()],
             scopes: vec!["mcp".to_string()],
@@ -175,13 +191,63 @@ impl Config {
         self
     }
 
-    /// Turns on token introspection (RFC 7662) at `<issuer>/oauth/introspect`, for resource servers that present one
-    /// of these secrets as a bearer token. Store the secrets' digests (`crate::token::digest`), not the secrets.
+    /// Turns on token introspection (RFC 7662) at `<issuer>/oauth/introspect`, and lets a resource server that
+    /// presents this secret as a bearer token introspect tokens for `resources` (only those: RFC 7662, section 4).
+    /// Pass the secret's digest (`crate::token::digest`), not the secret. Call it once for each resource server.
     #[must_use]
-    pub fn with_introspection(mut self, secret_hashes: &[&str]) -> Self {
+    pub fn with_introspection(mut self, secret_hash: &str, resources: &[&str]) -> Self {
         self.introspection_endpoint = Some(format!("{}/oauth/introspect", self.issuer));
-        self.introspection_secret_hashes = secret_hashes.iter().map(|h| (*h).to_string()).collect();
+        self.introspection.push(IntrospectionClient {
+            secret_hash: secret_hash.to_string(),
+            resources: resources.iter().map(|r| (*r).to_string()).collect(),
+        });
         self
+    }
+
+    /// Checks the setup: called by `Provider::new`, so a mistake fails at startup rather than on a request.
+    ///
+    /// # Errors
+    /// What's wrong.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |m: String| Err(ConfigError(m));
+        let web_url = |name: &str, u: &str| -> Result<(), ConfigError> {
+            let Ok(url) = Url::parse(u) else { return Err(ConfigError(format!("{name} isn't a URL: {u}"))) };
+            let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+                return Err(ConfigError(format!("{name} must be https (http only for localhost): {u}")));
+            }
+            if url.query().is_some() || url.fragment().is_some() {
+                return Err(ConfigError(format!("{name} can't have a query or fragment: {u}")));
+            }
+            Ok(())
+        };
+        web_url("issuer", &self.issuer)?;
+        web_url("authorization_endpoint", &self.authorization_endpoint)?;
+        web_url("token_endpoint", &self.token_endpoint)?;
+        web_url("revocation_endpoint", &self.revocation_endpoint)?;
+        if self.resources.is_empty() {
+            return bad("at least one resource is needed".into());
+        }
+        for r in &self.resources {
+            web_url("resource", r)?;
+        }
+        if self.scopes.is_empty() || self.scopes.iter().any(|s| s.is_empty() || s.contains(' ')) {
+            return bad("at least one scope is needed, and scopes can't be empty or contain spaces".into());
+        }
+        let p = &self.prefixes;
+        if p.access.is_empty() || p.refresh.is_empty() || p.access == p.refresh || p.access.starts_with(&p.refresh)
+            || p.refresh.starts_with(&p.access)
+        {
+            return bad("the access and refresh token prefixes must be set and distinct".into());
+        }
+        for c in &self.introspection {
+            for r in &c.resources {
+                if !self.resources.contains(r) {
+                    return bad(format!("an introspection client names a resource that isn't configured: {r}"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The known app with this `client_id`.
@@ -193,5 +259,33 @@ impl Config {
     /// Every protected name: the known apps' and `protected_names`.
     pub fn protected(&self) -> impl Iterator<Item = &str> {
         self.known_clients.iter().map(|k| k.name.as_str()).chain(self.protected_names.iter().map(String::as_str))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok() -> Config {
+        Config::new("https://mcp.example.com", "https://app.example.com/oauth/authorize", "https://mcp.example.com/mcp")
+    }
+
+    #[test]
+    fn mistakes_are_caught_at_startup() {
+        assert_eq!(ok().validate(), Ok(()));
+        assert!(Config::new("http://localhost:5150", "http://localhost:5150/oauth/authorize", "http://localhost:5150/mcp")
+            .validate()
+            .is_ok());
+        let bad = |c: Config| c.validate().unwrap_err().0;
+        assert!(bad(Config::new("http://mcp.example.com", "https://a.example/o", "https://mcp.example.com/mcp")).contains("https"));
+        assert!(bad(Config::new("https://mcp.example.com?x=1", "https://a.example/o", "https://m.example/mcp")).contains("query"));
+        assert!(bad(ok().with_scopes(&[])).contains("scope"));
+        assert!(bad(ok().with_scopes(&["a b"])).contains("scope"));
+        let mut c = ok();
+        c.resources.clear();
+        assert!(bad(c).contains("resource"));
+        let same = Prefixes { access: "x_".into(), refresh: "x_".into(), client_secret: "y_".into() };
+        assert!(bad(ok().with_prefixes(same)).contains("prefixes"));
+        assert!(bad(ok().with_introspection("h", &["https://elsewhere.example/"])).contains("isn't configured"));
     }
 }

@@ -1,10 +1,12 @@
 //! PostgreSQL storage for `oauth-provider`, on sqlx.
 //!
-//! Three tables: `oauth_clients`, `oauth_codes` and `oauth_tokens` (`SCHEMA`). Run `PostgresStorage::migrate` at boot,
-//! or copy `SCHEMA` into your own migrations. Every secret column holds a SHA-256 digest, never the secret.
+//! Four tables: `oauth_clients`, `oauth_codes`, `oauth_tokens` and `oauth_families` (`SCHEMA`). Run
+//! `PostgresStorage::migrate` at boot, or copy `SCHEMA` into your own migrations. Every secret column holds a SHA-256
+//! digest, never the secret.
 //!
-//! Codes and refresh tokens are consumed with one `UPDATE ... RETURNING` whose `SET` expressions read the row as it
-//! was, so concurrent requests are serialised by the row lock and exactly one sees a fresh code or token.
+//! Exchanging a code, rotating a refresh token, revoking a family and disconnecting each run in one transaction, and
+//! take their row locks in one order (codes, then families, then tokens), so they serialise without deadlocking:
+//! a replay revokes the tokens a racing request wrote, or that request sees the revocation and writes nothing.
 //!
 //! ```no_run
 //! # async fn boot() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,10 +20,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use oauth_provider::clients::{Client, Registration};
 use oauth_provider::storage::{
-    Access, Code, Connection, Consumed, NewCode, NewTokens, Result, Storage, StorageError, Swept, Tokens,
+    Access, Code, Connection, Exchange, NewCode, NewTokens, Result, Rotation, Storage, StorageError, Swept, Tokens,
 };
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 /// The tables, as `CREATE TABLE IF NOT EXISTS` statements.
 pub const SCHEMA: &str = r"
@@ -38,6 +40,7 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
 );
 CREATE TABLE IF NOT EXISTS oauth_codes (
   code_hash TEXT PRIMARY KEY,
+  family_id TEXT NOT NULL,
   client_id TEXT NOT NULL REFERENCES oauth_clients (client_id) ON DELETE CASCADE,
   subject TEXT NOT NULL,
   redirect_uri TEXT NOT NULL,
@@ -46,12 +49,16 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
   scope TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL,
-  used_at TIMESTAMPTZ,
-  -- Set by each consume: whether the code had been used before it.
-  replayed BOOLEAN NOT NULL DEFAULT false
+  used_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS oauth_codes_subject ON oauth_codes (subject, client_id);
 CREATE INDEX IF NOT EXISTS oauth_codes_expires ON oauth_codes (expires_at);
+-- One row per connection that has tokens or was revoked: the lock that serialises writes into a family with its
+-- revocation, and the record that a revoked family stays revoked.
+CREATE TABLE IF NOT EXISTS oauth_families (
+  family_id TEXT PRIMARY KEY,
+  revoked_at TIMESTAMPTZ
+);
 CREATE TABLE IF NOT EXISTS oauth_tokens (
   id BIGSERIAL PRIMARY KEY,
   family_id TEXT NOT NULL,
@@ -67,9 +74,7 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
   refresh_expires_at TIMESTAMPTZ NOT NULL,
   refreshed_at TIMESTAMPTZ,
   revoked_at TIMESTAMPTZ,
-  last_used_at TIMESTAMPTZ,
-  -- Set by each rotation: what the pair was before it (0 live, 1 revoked, 2 already refreshed).
-  rotation SMALLINT NOT NULL DEFAULT 0
+  last_used_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS oauth_tokens_family ON oauth_tokens (family_id);
 CREATE INDEX IF NOT EXISTS oauth_tokens_code ON oauth_tokens (code_hash) WHERE code_hash IS NOT NULL;
@@ -78,7 +83,6 @@ CREATE INDEX IF NOT EXISTS oauth_tokens_refresh_expires ON oauth_tokens (refresh
 ";
 
 /// `Storage` on a PostgreSQL pool.
-#[derive(Debug, Clone)]
 pub struct PostgresStorage {
     pool: PgPool,
 }
@@ -195,11 +199,12 @@ impl Storage for PostgresStorage {
 
     async fn insert_code(&self, c: &NewCode) -> Result<()> {
         sqlx::query(
-            "INSERT INTO oauth_codes (code_hash, client_id, subject, redirect_uri, code_challenge, resource, scope,
-               created_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO oauth_codes (code_hash, family_id, client_id, subject, redirect_uri, code_challenge, resource,
+               scope, created_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(&c.code_hash)
+        .bind(&c.family_id)
         .bind(&c.client_id)
         .bind(&c.subject)
         .bind(&c.redirect_uri)
@@ -214,74 +219,68 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
-    async fn consume_code(&self, code_hash: &str, at: DateTime<Utc>) -> Result<Option<Consumed>> {
+    async fn code(&self, code_hash: &str) -> Result<Option<Code>> {
         let row = sqlx::query(
-            "UPDATE oauth_codes SET replayed = used_at IS NOT NULL, used_at = COALESCE(used_at, $2)
-             WHERE code_hash = $1
-             RETURNING code_hash, client_id, subject, redirect_uri, code_challenge, resource, scope, expires_at, replayed",
+            "SELECT code_hash, family_id, client_id, subject, redirect_uri, code_challenge, resource, scope, expires_at,
+               used_at IS NOT NULL AS used
+             FROM oauth_codes WHERE code_hash = $1",
         )
         .bind(code_hash)
-        .bind(at)
         .fetch_optional(&self.pool)
         .await
         .map_err(db)?;
         let Some(r) = row else { return Ok(None) };
-        Ok(Some(Consumed {
-            code: Code {
-                code_hash: r.try_get("code_hash").map_err(db)?,
-                client_id: r.try_get("client_id").map_err(db)?,
-                subject: r.try_get("subject").map_err(db)?,
-                redirect_uri: r.try_get("redirect_uri").map_err(db)?,
-                code_challenge: r.try_get("code_challenge").map_err(db)?,
-                resource: r.try_get("resource").map_err(db)?,
-                scope: r.try_get("scope").map_err(db)?,
-                expires_at: r.try_get("expires_at").map_err(db)?,
-            },
-            was_used: r.try_get("replayed").map_err(db)?,
+        Ok(Some(Code {
+            code_hash: r.try_get("code_hash").map_err(db)?,
+            family_id: r.try_get("family_id").map_err(db)?,
+            client_id: r.try_get("client_id").map_err(db)?,
+            subject: r.try_get("subject").map_err(db)?,
+            redirect_uri: r.try_get("redirect_uri").map_err(db)?,
+            code_challenge: r.try_get("code_challenge").map_err(db)?,
+            resource: r.try_get("resource").map_err(db)?,
+            scope: r.try_get("scope").map_err(db)?,
+            expires_at: r.try_get("expires_at").map_err(db)?,
+            used: r.try_get("used").map_err(db)?,
         }))
     }
 
-    async fn insert_tokens(&self, t: &NewTokens) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO oauth_tokens (family_id, code_hash, client_id, subject, access_hash, refresh_hash, resource,
-               scope, created_at, access_expires_at, refresh_expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        )
-        .bind(&t.family_id)
-        .bind(&t.code_hash)
-        .bind(&t.client_id)
-        .bind(&t.subject)
-        .bind(&t.access_hash)
-        .bind(&t.refresh_hash)
-        .bind(&t.resource)
-        .bind(&t.scope)
-        .bind(t.created_at)
-        .bind(t.access_expires_at)
-        .bind(t.refresh_expires_at)
-        .execute(&self.pool)
-        .await
-        .map_err(db)?;
-        Ok(())
+    async fn exchange_code(&self, code_hash: &str, at: DateTime<Utc>, t: &NewTokens) -> Result<Exchange> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let row = sqlx::query("SELECT family_id, used_at IS NOT NULL AS used FROM oauth_codes WHERE code_hash = $1 FOR UPDATE")
+            .bind(code_hash)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        let Some(r) = row else { return Ok(Exchange::Unknown) };
+        let family: String = r.try_get("family_id").map_err(db)?;
+        let used: bool = r.try_get("used").map_err(db)?;
+        sqlx::query("UPDATE oauth_codes SET used_at = COALESCE(used_at, $2) WHERE code_hash = $1")
+            .bind(code_hash)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let family_revoked = lock_family(&mut tx, &family).await?;
+        if used || family_revoked {
+            revoke_family_in(&mut tx, &family, at).await?;
+            tx.commit().await.map_err(db)?;
+            return Ok(Exchange::Replayed);
+        }
+        insert_tokens(&mut tx, &family, Some(code_hash), t).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(Exchange::Issued)
     }
 
-    async fn rotate_refresh(&self, refresh_hash: &str, at: DateTime<Utc>) -> Result<Option<Tokens>> {
+    async fn refresh_tokens(&self, refresh_hash: &str) -> Result<Option<Tokens>> {
         let row = sqlx::query(
-            "UPDATE oauth_tokens SET
-               rotation = CASE WHEN refreshed_at IS NOT NULL THEN 2 WHEN revoked_at IS NOT NULL THEN 1 ELSE 0 END,
-               refreshed_at = COALESCE(refreshed_at, $2), revoked_at = COALESCE(revoked_at, $2)
-             WHERE refresh_hash = $1
-             RETURNING family_id, client_id, subject, resource, scope, refresh_expires_at, refreshed_at, revoked_at,
-               rotation",
+            "SELECT family_id, client_id, subject, resource, scope, refresh_expires_at, refreshed_at, revoked_at
+             FROM oauth_tokens WHERE refresh_hash = $1",
         )
         .bind(refresh_hash)
-        .bind(at)
         .fetch_optional(&self.pool)
         .await
         .map_err(db)?;
         let Some(r) = row else { return Ok(None) };
-        let rotation: i16 = r.try_get("rotation").map_err(db)?;
-        let refreshed_at: Option<DateTime<Utc>> = r.try_get("refreshed_at").map_err(db)?;
-        let revoked_at: Option<DateTime<Utc>> = r.try_get("revoked_at").map_err(db)?;
         Ok(Some(Tokens {
             family_id: r.try_get("family_id").map_err(db)?,
             client_id: r.try_get("client_id").map_err(db)?,
@@ -289,32 +288,58 @@ impl Storage for PostgresStorage {
             resource: r.try_get("resource").map_err(db)?,
             scope: r.try_get("scope").map_err(db)?,
             refresh_expires_at: r.try_get("refresh_expires_at").map_err(db)?,
-            refreshed_at: refreshed_at.filter(|_| rotation == 2),
-            revoked_at: revoked_at.filter(|_| rotation >= 1),
+            refreshed_at: r.try_get("refreshed_at").map_err(db)?,
+            revoked_at: r.try_get("revoked_at").map_err(db)?,
         }))
     }
 
-    async fn revoke_family(&self, family_id: &str, at: DateTime<Utc>) -> Result<u64> {
-        let r = sqlx::query("UPDATE oauth_tokens SET revoked_at = $2 WHERE family_id = $1 AND revoked_at IS NULL")
-            .bind(family_id)
-            .bind(at)
-            .execute(&self.pool)
+    async fn rotate(&self, refresh_hash: &str, at: DateTime<Utc>, successor: &NewTokens) -> Result<Rotation> {
+        // The family first (a token's family never changes), so the locks are taken in the same order as
+        // `revoke_family`: the family's row, then the token's.
+        let family: Option<String> = sqlx::query_scalar("SELECT family_id FROM oauth_tokens WHERE refresh_hash = $1")
+            .bind(refresh_hash)
+            .fetch_optional(&self.pool)
             .await
             .map_err(db)?;
-        Ok(r.rows_affected())
-    }
-
-    async fn revoke_code_families(&self, code_hash: &str, at: DateTime<Utc>) -> Result<u64> {
+        let Some(family) = family else { return Ok(Rotation::Unknown) };
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let family_revoked = lock_family(&mut tx, &family).await?;
         let r = sqlx::query(
-            "UPDATE oauth_tokens SET revoked_at = $2 WHERE revoked_at IS NULL AND family_id IN
-               (SELECT family_id FROM oauth_tokens WHERE code_hash = $1)",
+            "SELECT refreshed_at IS NOT NULL AS refreshed, revoked_at IS NOT NULL AS revoked, refresh_expires_at
+             FROM oauth_tokens WHERE refresh_hash = $1 FOR UPDATE",
         )
-        .bind(code_hash)
-        .bind(at)
-        .execute(&self.pool)
+        .bind(refresh_hash)
+        .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
-        Ok(r.rows_affected())
+        let refreshed: bool = r.try_get("refreshed").map_err(db)?;
+        let revoked: bool = r.try_get("revoked").map_err(db)?;
+        let expires: DateTime<Utc> = r.try_get("refresh_expires_at").map_err(db)?;
+        if refreshed {
+            revoke_family_in(&mut tx, &family, at).await?;
+            tx.commit().await.map_err(db)?;
+            return Ok(Rotation::Reused);
+        }
+        if revoked || family_revoked || expires <= at {
+            tx.rollback().await.map_err(db)?;
+            return Ok(Rotation::Dead);
+        }
+        sqlx::query("UPDATE oauth_tokens SET refreshed_at = $2, revoked_at = $2 WHERE refresh_hash = $1")
+            .bind(refresh_hash)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        insert_tokens(&mut tx, &family, None, successor).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(Rotation::Rotated)
+    }
+
+    async fn revoke_family(&self, family_id: &str, at: DateTime<Utc>) -> Result<u64> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let n = revoke_family_in(&mut tx, family_id, at).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(n)
     }
 
     async fn family_of(&self, token_hash: &str, client_id: &str) -> Result<Option<String>> {
@@ -329,11 +354,12 @@ impl Storage for PostgresStorage {
     }
 
     async fn access(&self, access_hash: &str, at: DateTime<Utc>) -> Result<Option<Access>> {
+        // A read on every request, and a write at most once a minute per token, so parallel requests with one token
+        // don't queue on its row.
         let row = sqlx::query(
-            "UPDATE oauth_tokens SET last_used_at = CASE
-               WHEN last_used_at IS NULL OR last_used_at < $3 THEN $2 ELSE last_used_at END
-             WHERE access_hash = $1 AND revoked_at IS NULL AND access_expires_at > $2
-             RETURNING family_id, client_id, subject, resource, scope, access_expires_at",
+            "SELECT id, family_id, client_id, subject, resource, scope, access_expires_at,
+               last_used_at IS NULL OR last_used_at < $3 AS stale
+             FROM oauth_tokens WHERE access_hash = $1 AND revoked_at IS NULL AND access_expires_at > $2",
         )
         .bind(access_hash)
         .bind(at)
@@ -342,6 +368,15 @@ impl Storage for PostgresStorage {
         .await
         .map_err(db)?;
         let Some(r) = row else { return Ok(None) };
+        if r.try_get::<bool, _>("stale").map_err(db)? {
+            sqlx::query("UPDATE oauth_tokens SET last_used_at = $2 WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < $3)")
+                .bind(r.try_get::<i64, _>("id").map_err(db)?)
+                .bind(at)
+                .bind(at - Duration::minutes(1))
+                .execute(&self.pool)
+                .await
+                .map_err(db)?;
+        }
         Ok(Some(Access {
             family_id: r.try_get("family_id").map_err(db)?,
             client_id: r.try_get("client_id").map_err(db)?,
@@ -379,43 +414,11 @@ impl Storage for PostgresStorage {
     }
 
     async fn disconnect(&self, subject: &str, client_id: &str, at: DateTime<Utc>) -> Result<u64> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query("UPDATE oauth_codes SET used_at = $3 WHERE subject = $1 AND client_id = $2 AND used_at IS NULL")
-            .bind(subject)
-            .bind(client_id)
-            .bind(at)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        let r = sqlx::query(
-            "UPDATE oauth_tokens SET revoked_at = $3 WHERE subject = $1 AND client_id = $2 AND revoked_at IS NULL",
-        )
-        .bind(subject)
-        .bind(client_id)
-        .bind(at)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        Ok(r.rows_affected())
+        self.disconnect_where(subject, Some(client_id), at).await
     }
 
     async fn disconnect_all(&self, subject: &str, at: DateTime<Utc>) -> Result<u64> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query("UPDATE oauth_codes SET used_at = $2 WHERE subject = $1 AND used_at IS NULL")
-            .bind(subject)
-            .bind(at)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        let r = sqlx::query("UPDATE oauth_tokens SET revoked_at = $2 WHERE subject = $1 AND revoked_at IS NULL")
-            .bind(subject)
-            .bind(at)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        Ok(r.rows_affected())
+        self.disconnect_where(subject, None, at).await
     }
 
     async fn sweep(&self, before: DateTime<Utc>) -> Result<Swept> {
@@ -436,14 +439,112 @@ impl Storage for PostgresStorage {
         .map_err(db)?
         .rows_affected();
         let clients = sqlx::query(
-            "DELETE FROM oauth_clients WHERE registration = 'dynamic' AND last_connected_at IS NULL AND created_at < $1",
+            "DELETE FROM oauth_clients WHERE last_connected_at IS NULL AND created_at < $1
+               AND NOT EXISTS (SELECT 1 FROM oauth_codes c WHERE c.client_id = oauth_clients.client_id)",
         )
         .bind(before)
         .execute(&mut *tx)
         .await
         .map_err(db)?
         .rows_affected();
+        sqlx::query(
+            "DELETE FROM oauth_families f WHERE NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.family_id = f.family_id)
+               AND NOT EXISTS (SELECT 1 FROM oauth_codes c WHERE c.family_id = f.family_id)",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(Swept { codes, tokens, clients })
     }
+}
+
+impl PostgresStorage {
+    async fn disconnect_where(&self, subject: &str, client_id: Option<&str>, at: DateTime<Utc>) -> Result<u64> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        // Codes, then families, then tokens: the same order as an exchange.
+        let mut families: Vec<String> = sqlx::query_scalar(
+            "UPDATE oauth_codes SET used_at = COALESCE(used_at, $3)
+             WHERE subject = $1 AND ($2::text IS NULL OR client_id = $2) RETURNING family_id",
+        )
+        .bind(subject)
+        .bind(client_id)
+        .bind(at)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        let from_tokens: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT family_id FROM oauth_tokens WHERE subject = $1 AND ($2::text IS NULL OR client_id = $2)",
+        )
+        .bind(subject)
+        .bind(client_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        families.extend(from_tokens);
+        families.sort();
+        families.dedup();
+        let mut n = 0;
+        for family in &families {
+            n += revoke_family_in(&mut tx, family, at).await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(n)
+    }
+}
+
+/// Takes the family's row lock (creating the row), and says whether the family is revoked.
+async fn lock_family(tx: &mut PgConnection, family: &str) -> Result<bool> {
+    sqlx::query_scalar(
+        "INSERT INTO oauth_families (family_id) VALUES ($1)
+         ON CONFLICT (family_id) DO UPDATE SET family_id = EXCLUDED.family_id
+         RETURNING revoked_at IS NOT NULL",
+    )
+    .bind(family)
+    .fetch_one(tx)
+    .await
+    .map_err(db)
+}
+
+/// Marks the family revoked (under its row lock) and revokes its live tokens.
+async fn revoke_family_in(tx: &mut PgConnection, family: &str, at: DateTime<Utc>) -> Result<u64> {
+    sqlx::query(
+        "INSERT INTO oauth_families (family_id, revoked_at) VALUES ($1, $2)
+         ON CONFLICT (family_id) DO UPDATE SET revoked_at = COALESCE(oauth_families.revoked_at, EXCLUDED.revoked_at)",
+    )
+    .bind(family)
+    .bind(at)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    let r = sqlx::query("UPDATE oauth_tokens SET revoked_at = $2 WHERE family_id = $1 AND revoked_at IS NULL")
+        .bind(family)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    Ok(r.rows_affected())
+}
+
+async fn insert_tokens(tx: &mut PgConnection, family: &str, code_hash: Option<&str>, t: &NewTokens) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO oauth_tokens (family_id, code_hash, client_id, subject, access_hash, refresh_hash, resource,
+           scope, created_at, access_expires_at, refresh_expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(family)
+    .bind(code_hash)
+    .bind(&t.client_id)
+    .bind(&t.subject)
+    .bind(&t.access_hash)
+    .bind(&t.refresh_hash)
+    .bind(&t.resource)
+    .bind(&t.scope)
+    .bind(t.created_at)
+    .bind(t.access_expires_at)
+    .bind(t.refresh_expires_at)
+    .execute(tx)
+    .await
+    .map_err(db)?;
+    Ok(())
 }

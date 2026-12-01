@@ -33,7 +33,7 @@
 //!     "https://mcp.example.com/mcp",
 //! )
 //! .with_service_name("Example");
-//! let provider = Provider::new(config, MemoryStorage::new());
+//! let provider = Provider::new(config, MemoryStorage::new()).expect("a valid config");
 //! assert_eq!(provider.authorization_server_metadata()["issuer"], "https://mcp.example.com");
 //! ```
 
@@ -41,7 +41,6 @@ pub mod clients;
 pub mod config;
 pub mod consent;
 pub mod error;
-#[cfg(any(test, feature = "memory"))]
 pub mod memory;
 pub mod names;
 pub mod provider;
@@ -50,7 +49,7 @@ pub mod storage;
 pub mod token;
 
 pub use clients::{Client, KnownClient};
-pub use config::{Config, Lifetimes};
+pub use config::{Config, ConfigError, IntrospectionClient, Lifetimes};
 pub use error::OAuthError;
 pub use provider::{
     AuthorizationRequest, AuthorizeError, Clock, Documents, Issued, NoDocuments, Provider, Refusal, ResourceVerifier,

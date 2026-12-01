@@ -16,8 +16,8 @@ async fn server(resource: &str) -> (Arc<Provider<MemoryStorage>>, String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let config = Config::new(&origin, &format!("{origin}/oauth/authorize"), resource)
-        .with_introspection(&[&digest("rs-secret")]);
-    let provider = Arc::new(Provider::new(config, MemoryStorage::new()));
+        .with_introspection(&digest("rs-secret"), &[resource]);
+    let provider = Arc::new(Provider::new(config, MemoryStorage::new()).expect("a valid config"));
     let app = oauth_provider_axum::endpoints(provider.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (provider, format!("{origin}/oauth/introspect"))

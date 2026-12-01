@@ -22,7 +22,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-oauth-provider = { workspace = true, features = ["memory"] }
 oauth-provider-axum.workspace = true
 tokio.workspace = true
 

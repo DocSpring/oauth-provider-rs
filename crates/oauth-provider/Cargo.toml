@@ -12,11 +12,6 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[features]
-default = []
-## An in-memory `Storage`, for tests, examples and single-process prototypes.
-memory = []
-
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true

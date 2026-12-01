@@ -18,7 +18,6 @@ oauth-provider.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-oauth-provider = { workspace = true, features = ["memory"] }
 
 [lints]
 workspace = true

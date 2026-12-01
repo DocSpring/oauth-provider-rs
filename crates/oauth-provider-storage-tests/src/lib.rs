@@ -8,16 +8,17 @@
 //! }
 //! ```
 //!
-//! It checks what the server relies on: that a code or refresh token can only be consumed once even when requests
-//! race, that revoking a family reaches every pair in it, that expired and revoked tokens never verify, and that
-//! sweeping deletes only what's no use. A failure panics with the test's name.
+//! It checks what the server relies on: that a code or refresh token is spent exactly once even when requests race,
+//! that a replay revokes its whole family including tokens a racing request wrote, that revoking a family also
+//! refuses later writes into it, that expired and revoked tokens never verify, and that sweeping deletes only what's
+//! no use. A failure panics with the test's name.
 
 use std::future::Future;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use oauth_provider::clients::{Client, Registration};
-use oauth_provider::storage::{NewCode, NewTokens, Storage};
+use oauth_provider::storage::{Exchange, NewCode, NewTokens, Rotation, Storage};
 
 type BoxFuture<'a> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -65,14 +66,16 @@ pub fn tests<S: Storage>() -> Vec<Test<S>> {
         t!(clients_are_stored_and_found),
         t!(a_client_id_can_be_inserted_once),
         t!(upserting_a_client_keeps_when_it_was_made_and_connected),
-        t!(codes_are_consumed_once),
-        t!(racing_requests_consume_a_code_once),
+        t!(looking_up_a_code_changes_nothing),
+        t!(a_code_is_exchanged_once_and_a_replay_revokes_its_tokens),
+        t!(racing_exchanges_of_a_code_leave_no_live_tokens),
         t!(only_live_access_tokens_are_found),
         t!(using_an_access_token_is_noted_at_most_once_a_minute),
-        t!(rotating_a_refresh_token_reports_reuse),
-        t!(racing_requests_rotate_a_refresh_token_once),
-        t!(revoking_a_family_reaches_every_pair_in_it),
-        t!(a_replayed_code_revokes_the_families_it_started),
+        t!(rotating_a_refresh_token_replaces_it_and_a_reuse_revokes_the_family),
+        t!(racing_rotations_leave_no_live_tokens),
+        t!(a_dead_refresh_token_rotates_nothing),
+        t!(revoking_a_family_also_refuses_later_writes_into_it),
+        t!(revocation_racing_rotation_leaves_no_live_tokens),
         t!(revocation_finds_a_family_only_for_its_client),
         t!(connections_list_live_apps_newest_first),
         t!(disconnecting_ends_tokens_and_unused_codes),
@@ -91,7 +94,7 @@ fn client(id: &str, registration: Registration) -> Client {
         registration,
         name: format!("App {id}"),
         client_uri: Some("https://app.example".into()),
-        redirect_uris: vec!["https://app.example/cb".into(), "http://127.0.0.1/cb".into()],
+        redirect_uris: vec!["https://app.example/cb".into(), "http://127.0.0.1/cb?x=1,2".into()],
         secret_hash: Some("ab".repeat(32)),
         metadata_fetched_at: None,
         created_at: t0(),
@@ -99,9 +102,10 @@ fn client(id: &str, registration: Registration) -> Client {
     }
 }
 
-fn code(hash: &str, client_id: &str, subject: &str) -> NewCode {
+fn code(hash: &str, family: &str, client_id: &str, subject: &str) -> NewCode {
     NewCode {
         code_hash: hash.to_string(),
+        family_id: family.to_string(),
         client_id: client_id.to_string(),
         subject: subject.to_string(),
         redirect_uri: "https://app.example/cb".into(),
@@ -113,10 +117,9 @@ fn code(hash: &str, client_id: &str, subject: &str) -> NewCode {
     }
 }
 
-fn tokens(n: &str, family: &str, code_hash: Option<&str>, client_id: &str, subject: &str) -> NewTokens {
+fn tokens(n: &str, family: &str, client_id: &str, subject: &str) -> NewTokens {
     NewTokens {
         family_id: family.to_string(),
-        code_hash: code_hash.map(str::to_string),
         client_id: client_id.to_string(),
         subject: subject.to_string(),
         access_hash: format!("access-{n}"),
@@ -133,6 +136,21 @@ async fn with_clients<S: Storage>(s: &S, ids: &[&str]) {
     for id in ids {
         s.insert_client(&client(id, Registration::Dynamic)).await.expect("insert_client");
     }
+}
+
+/// A connection: a code for `family`, exchanged for tokens `n`.
+async fn connect<S: Storage>(s: &S, n: &str, family: &str, client_id: &str, subject: &str) {
+    connect_with(s, tokens(n, family, client_id, subject)).await;
+}
+
+async fn connect_with<S: Storage>(s: &S, t: NewTokens) {
+    let hash = format!("code-{}", t.access_hash);
+    s.insert_code(&code(&hash, &t.family_id, &t.client_id, &t.subject)).await.unwrap();
+    assert_eq!(s.exchange_code(&hash, t0(), &t).await.unwrap(), Exchange::Issued);
+}
+
+async fn live<S: Storage>(s: &S, n: &str) -> bool {
+    s.access(&format!("access-{n}"), t0()).await.unwrap().is_some()
 }
 
 async fn clients_are_stored_and_found<S: Storage>(s: Arc<S>) {
@@ -176,131 +194,179 @@ async fn upserting_a_client_keeps_when_it_was_made_and_connected<S: Storage>(s: 
     assert_eq!(s.client(id).await.unwrap(), Some(stored));
 }
 
-async fn codes_are_consumed_once<S: Storage>(s: Arc<S>) {
+async fn looking_up_a_code_changes_nothing<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["abc"]).await;
-    let c = code("h1", "abc", "user-1");
+    let c = code("h1", "fam-1", "abc", "user-1");
     s.insert_code(&c).await.unwrap();
-    let first = s.consume_code("h1", t0()).await.unwrap().expect("a stored code is found");
-    assert!(!first.was_used);
-    assert_eq!(
-        (first.code.client_id.as_str(), first.code.subject.as_str(), first.code.scope.as_str()),
-        ("abc", "user-1", "mcp org:acme")
-    );
-    assert_eq!(first.code.redirect_uri, c.redirect_uri);
-    assert_eq!(first.code.code_challenge, c.code_challenge);
-    assert_eq!(first.code.resource, c.resource);
-    assert_eq!(first.code.expires_at, c.expires_at);
-    assert!(s.consume_code("h1", t0()).await.unwrap().unwrap().was_used, "the second consume reports a replay");
-    assert!(s.consume_code("nope", t0()).await.unwrap().is_none());
+    for _ in 0..2 {
+        let found = s.code("h1").await.unwrap().expect("found");
+        assert!(!found.used);
+        assert_eq!((found.family_id.as_str(), found.client_id.as_str(), found.subject.as_str()), ("fam-1", "abc", "user-1"));
+        assert_eq!((found.redirect_uri, found.code_challenge, found.resource), (c.redirect_uri.clone(), c.code_challenge.clone(), c.resource.clone()));
+        assert_eq!((found.scope.as_str(), found.expires_at), ("mcp org:acme", c.expires_at));
+    }
+    assert!(s.code("nope").await.unwrap().is_none());
 }
 
-async fn racing_requests_consume_a_code_once<S: Storage>(s: Arc<S>) {
+async fn a_code_is_exchanged_once_and_a_replay_revokes_its_tokens<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["abc"]).await;
-    s.insert_code(&code("h1", "abc", "user-1")).await.unwrap();
+    s.insert_code(&code("h1", "fam-1", "abc", "user-1")).await.unwrap();
+    assert_eq!(s.exchange_code("h1", t0(), &tokens("1", "fam-1", "abc", "user-1")).await.unwrap(), Exchange::Issued);
+    let a = s.access("access-1", t0()).await.unwrap().expect("the exchanged tokens are live");
+    assert_eq!(a.family_id, "fam-1");
+    assert!(s.code("h1").await.unwrap().unwrap().used);
+    assert_eq!(s.exchange_code("h1", t0(), &tokens("2", "fam-1", "abc", "user-1")).await.unwrap(), Exchange::Replayed);
+    assert!(!live(&*s, "1").await, "a replay revokes the first exchange's tokens");
+    assert!(!live(&*s, "2").await, "and stores nothing");
+    assert_eq!(s.exchange_code("nope", t0(), &tokens("3", "x", "abc", "user-1")).await.unwrap(), Exchange::Unknown);
+}
+
+async fn racing_exchanges_of_a_code_leave_no_live_tokens<S: Storage>(s: Arc<S>) {
+    with_clients(&*s, &["abc"]).await;
+    s.insert_code(&code("h1", "fam-1", "abc", "user-1")).await.unwrap();
     let mut handles = vec![];
-    for _ in 0..8 {
+    for i in 0..8 {
         let s = s.clone();
-        handles.push(tokio::spawn(async move { s.consume_code("h1", t0()).await.unwrap().unwrap().was_used }));
+        handles.push(tokio::spawn(async move {
+            s.exchange_code("h1", t0(), &tokens(&i.to_string(), "fam-1", "abc", "user-1")).await.unwrap()
+        }));
     }
-    let mut fresh = 0;
+    let mut issued = 0;
     for h in handles {
-        if !h.await.unwrap() {
-            fresh += 1;
+        if h.await.unwrap() == Exchange::Issued {
+            issued += 1;
         }
     }
-    assert_eq!(fresh, 1, "exactly one of eight racing requests consumes the code");
+    assert_eq!(issued, 1, "exactly one of eight racing exchanges issues tokens");
+    for i in 0..8 {
+        assert!(!live(&*s, &i.to_string()).await, "the replays revoked the winner's tokens too ({i})");
+    }
 }
 
 async fn only_live_access_tokens_are_found<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["abc"]).await;
-    s.insert_tokens(&tokens("1", "fam-1", None, "abc", "user-1")).await.unwrap();
+    connect(&*s, "1", "fam-1", "abc", "user-1").await;
     let a = s.access("access-1", t0()).await.unwrap().expect("a live token is found");
     assert_eq!((a.subject.as_str(), a.client_id.as_str(), a.family_id.as_str()), ("user-1", "abc", "fam-1"));
-    assert_eq!(a.resource, "https://mcp.example.com/mcp");
+    assert_eq!((a.resource.as_str(), a.scope.as_str()), ("https://mcp.example.com/mcp", "mcp"));
     assert_eq!(a.expires_at, t0() + Duration::hours(1));
     assert!(s.access("refresh-1", t0()).await.unwrap().is_none(), "a refresh token isn't an access token");
     assert!(s.access("access-1", t0() + Duration::hours(1)).await.unwrap().is_none(), "expired at its expiry");
     s.revoke_family("fam-1", t0()).await.unwrap();
-    assert!(s.access("access-1", t0()).await.unwrap().is_none(), "revoked");
+    assert!(!live(&*s, "1").await, "revoked");
 }
 
 async fn using_an_access_token_is_noted_at_most_once_a_minute<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["abc"]).await;
-    s.insert_tokens(&tokens("1", "fam-1", None, "abc", "user-1")).await.unwrap();
-    s.access("access-1", t0() + Duration::seconds(10)).await.unwrap();
-    let used = |at| {
+    connect(&*s, "1", "fam-1", "abc", "user-1").await;
+    let used = || {
         let s = s.clone();
-        async move { s.connections("user-1", at).await.unwrap()[0].last_used_at }
+        async move { s.connections("user-1", t0()).await.unwrap()[0].last_used_at }
     };
-    assert_eq!(used(t0()).await, Some(t0() + Duration::seconds(10)));
+    s.access("access-1", t0() + Duration::seconds(10)).await.unwrap();
+    assert_eq!(used().await, Some(t0() + Duration::seconds(10)));
     s.access("access-1", t0() + Duration::seconds(30)).await.unwrap();
-    assert_eq!(used(t0()).await, Some(t0() + Duration::seconds(10)), "not again within a minute");
+    assert_eq!(used().await, Some(t0() + Duration::seconds(10)), "not again within a minute");
     s.access("access-1", t0() + Duration::seconds(80)).await.unwrap();
-    assert_eq!(used(t0()).await, Some(t0() + Duration::seconds(80)), "again after a minute");
+    assert_eq!(used().await, Some(t0() + Duration::seconds(80)), "again after a minute");
 }
 
-async fn rotating_a_refresh_token_reports_reuse<S: Storage>(s: Arc<S>) {
+async fn rotating_a_refresh_token_replaces_it_and_a_reuse_revokes_the_family<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["abc"]).await;
-    s.insert_tokens(&tokens("1", "fam-1", None, "abc", "user-1")).await.unwrap();
-    let first = s.rotate_refresh("refresh-1", t0()).await.unwrap().expect("found");
-    assert_eq!(first.refreshed_at, None);
-    assert_eq!(first.revoked_at, None);
-    assert_eq!(
-        (first.family_id.as_str(), first.client_id.as_str(), first.subject.as_str()),
-        ("fam-1", "abc", "user-1")
-    );
-    assert_eq!((first.scope.as_str(), first.resource.as_str()), ("mcp", "https://mcp.example.com/mcp"));
-    assert_eq!(first.refresh_expires_at, t0() + Duration::days(90));
-    assert!(s.access("access-1", t0()).await.unwrap().is_none(), "rotating revokes the pair's access token");
-    let again = s.rotate_refresh("refresh-1", t0() + Duration::minutes(1)).await.unwrap().unwrap();
-    assert_eq!(again.refreshed_at, Some(t0()), "the second rotation sees the first");
-    assert!(s.rotate_refresh("nope", t0()).await.unwrap().is_none());
-}
-
-async fn racing_requests_rotate_a_refresh_token_once<S: Storage>(s: Arc<S>) {
-    with_clients(&*s, &["abc"]).await;
-    s.insert_tokens(&tokens("1", "fam-1", None, "abc", "user-1")).await.unwrap();
-    let mut handles = vec![];
-    for _ in 0..8 {
-        let s = s.clone();
-        handles.push(tokio::spawn(async move { s.rotate_refresh("refresh-1", t0()).await.unwrap().unwrap() }));
+    connect(&*s, "1", "fam-1", "abc", "user-1").await;
+    for _ in 0..2 {
+        let t = s.refresh_tokens("refresh-1").await.unwrap().expect("found");
+        assert_eq!((t.family_id.as_str(), t.client_id.as_str(), t.subject.as_str()), ("fam-1", "abc", "user-1"));
+        assert_eq!((t.scope.as_str(), t.resource.as_str()), ("mcp", "https://mcp.example.com/mcp"));
+        assert_eq!((t.refresh_expires_at, t.refreshed_at, t.revoked_at), (t0() + Duration::days(90), None, None));
     }
-    let mut fresh = 0;
+    let at = t0() + Duration::minutes(1);
+    assert_eq!(s.rotate("refresh-1", at, &tokens("2", "fam-1", "abc", "user-1")).await.unwrap(), Rotation::Rotated);
+    assert!(!live(&*s, "1").await, "rotating revokes the old pair");
+    assert!(live(&*s, "2").await, "the successor is live");
+    let old = s.refresh_tokens("refresh-1").await.unwrap().unwrap();
+    assert_eq!((old.refreshed_at, old.revoked_at), (Some(at), Some(at)));
+    assert_eq!(s.rotate("refresh-1", at, &tokens("3", "fam-1", "abc", "user-1")).await.unwrap(), Rotation::Reused);
+    assert!(!live(&*s, "2").await, "a reuse revokes the successor");
+    assert!(!live(&*s, "3").await, "and stores nothing");
+    assert_eq!(s.rotate("nope", at, &tokens("4", "x", "abc", "user-1")).await.unwrap(), Rotation::Unknown);
+}
+
+async fn racing_rotations_leave_no_live_tokens<S: Storage>(s: Arc<S>) {
+    with_clients(&*s, &["abc"]).await;
+    connect(&*s, "0", "fam-1", "abc", "user-1").await;
+    let mut handles = vec![];
+    for i in 1..=8 {
+        let s = s.clone();
+        handles.push(tokio::spawn(async move {
+            s.rotate("refresh-0", t0(), &tokens(&i.to_string(), "fam-1", "abc", "user-1")).await.unwrap()
+        }));
+    }
+    let mut rotated = 0;
     for h in handles {
-        if h.await.unwrap().refreshed_at.is_none() {
-            fresh += 1;
+        if h.await.unwrap() == Rotation::Rotated {
+            rotated += 1;
         }
     }
-    assert_eq!(fresh, 1, "exactly one of eight racing requests rotates the refresh token");
+    assert_eq!(rotated, 1, "exactly one of eight racing rotations succeeds");
+    for i in 0..=8 {
+        assert!(!live(&*s, &i.to_string()).await, "the reuses revoked the winner's successor too ({i})");
+    }
 }
 
-async fn revoking_a_family_reaches_every_pair_in_it<S: Storage>(s: Arc<S>) {
+async fn a_dead_refresh_token_rotates_nothing<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["abc"]).await;
-    s.insert_tokens(&tokens("1", "fam-1", None, "abc", "user-1")).await.unwrap();
-    s.insert_tokens(&tokens("2", "fam-1", None, "abc", "user-1")).await.unwrap();
-    s.insert_tokens(&tokens("3", "fam-2", None, "abc", "user-1")).await.unwrap();
-    assert_eq!(s.revoke_family("fam-1", t0()).await.unwrap(), 2);
-    assert!(s.access("access-1", t0()).await.unwrap().is_none());
-    assert!(s.access("access-2", t0()).await.unwrap().is_none());
-    assert!(s.access("access-3", t0()).await.unwrap().is_some(), "another family is untouched");
+    let mut expiring = tokens("1", "fam-1", "abc", "user-1");
+    expiring.refresh_expires_at = t0() + Duration::days(1);
+    connect_with(&*s, expiring).await;
+    let late = t0() + Duration::days(1);
+    assert_eq!(s.rotate("refresh-1", late, &tokens("2", "fam-1", "abc", "user-1")).await.unwrap(), Rotation::Dead);
+    assert!(!live(&*s, "2").await);
+    connect(&*s, "3", "fam-2", "abc", "user-1").await;
+    s.revoke_family("fam-2", t0()).await.unwrap();
+    assert_eq!(s.rotate("refresh-3", t0(), &tokens("4", "fam-2", "abc", "user-1")).await.unwrap(), Rotation::Dead);
+    assert!(!live(&*s, "4").await);
+    let t = s.refresh_tokens("refresh-3").await.unwrap().unwrap();
+    assert_eq!(t.refreshed_at, None, "a dead token isn't marked used");
+}
+
+async fn revoking_a_family_also_refuses_later_writes_into_it<S: Storage>(s: Arc<S>) {
+    with_clients(&*s, &["abc"]).await;
+    connect(&*s, "1", "fam-1", "abc", "user-1").await;
+    assert_eq!(s.rotate("refresh-1", t0(), &tokens("2", "fam-1", "abc", "user-1")).await.unwrap(), Rotation::Rotated);
+    connect(&*s, "3", "fam-other", "abc", "user-1").await;
+    assert_eq!(s.revoke_family("fam-1", t0()).await.unwrap(), 1, "the live pair (the rotated one was already revoked)");
+    assert!(!live(&*s, "2").await);
+    assert!(live(&*s, "3").await, "another family is untouched");
     assert_eq!(s.revoke_family("fam-1", t0()).await.unwrap(), 0, "already revoked pairs aren't counted again");
+    // A code approved for the revoked family can no longer store tokens.
+    s.insert_code(&code("late", "fam-1", "abc", "user-1")).await.unwrap();
+    assert_ne!(s.exchange_code("late", t0(), &tokens("4", "fam-1", "abc", "user-1")).await.unwrap(), Exchange::Issued);
+    assert!(!live(&*s, "4").await);
 }
 
-async fn a_replayed_code_revokes_the_families_it_started<S: Storage>(s: Arc<S>) {
+async fn revocation_racing_rotation_leaves_no_live_tokens<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["abc"]).await;
-    s.insert_code(&code("h1", "abc", "user-1")).await.unwrap();
-    s.insert_tokens(&tokens("1", "fam-1", Some("h1"), "abc", "user-1")).await.unwrap();
-    // A refresh: same family, no code.
-    s.insert_tokens(&tokens("2", "fam-1", None, "abc", "user-1")).await.unwrap();
-    s.insert_tokens(&tokens("3", "fam-2", None, "abc", "user-1")).await.unwrap();
-    assert_eq!(s.revoke_code_families("h1", t0()).await.unwrap(), 2);
-    assert!(s.access("access-2", t0()).await.unwrap().is_none(), "the refreshed pair goes too");
-    assert!(s.access("access-3", t0()).await.unwrap().is_some());
+    for round in 0..10 {
+        let family = format!("fam-{round}");
+        let first = format!("{round}-a");
+        let second = format!("{round}-b");
+        connect(&*s, &first, &family, "abc", "user-1").await;
+        let (s1, s2) = (s.clone(), s.clone());
+        let (f1, f2, old, sec) = (family.clone(), family.clone(), format!("refresh-{first}"), second.clone());
+        let rotate =
+            tokio::spawn(async move { s1.rotate(&old, t0(), &tokens(&sec, &f1, "abc", "user-1")).await.unwrap() });
+        let revoke = tokio::spawn(async move { s2.revoke_family(&f2, t0()).await.unwrap() });
+        rotate.await.unwrap();
+        revoke.await.unwrap();
+        assert!(!live(&*s, &first).await, "round {round}");
+        assert!(!live(&*s, &second).await, "round {round}: a successor written in the race is revoked too");
+    }
 }
 
 async fn revocation_finds_a_family_only_for_its_client<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["abc", "def"]).await;
-    s.insert_tokens(&tokens("1", "fam-1", None, "abc", "user-1")).await.unwrap();
+    connect(&*s, "1", "fam-1", "abc", "user-1").await;
     assert_eq!(s.family_of("access-1", "abc").await.unwrap().as_deref(), Some("fam-1"));
     assert_eq!(s.family_of("refresh-1", "abc").await.unwrap().as_deref(), Some("fam-1"));
     assert_eq!(s.family_of("access-1", "def").await.unwrap(), None, "another client's token");
@@ -309,14 +375,14 @@ async fn revocation_finds_a_family_only_for_its_client<S: Storage>(s: Arc<S>) {
 
 async fn connections_list_live_apps_newest_first<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["abc", "def", "ghi"]).await;
-    s.insert_tokens(&tokens("1", "fam-1", None, "abc", "user-1")).await.unwrap();
-    let mut later = tokens("2", "fam-2", None, "def", "user-1");
+    connect(&*s, "1", "fam-1", "abc", "user-1").await;
+    let mut later = tokens("2", "fam-2", "def", "user-1");
     later.created_at = t0() + Duration::hours(2);
-    s.insert_tokens(&later).await.unwrap();
+    connect_with(&*s, later).await;
     // A revoked connection and someone else's aren't listed.
-    s.insert_tokens(&tokens("3", "fam-3", None, "ghi", "user-1")).await.unwrap();
+    connect(&*s, "3", "fam-3", "ghi", "user-1").await;
     s.revoke_family("fam-3", t0()).await.unwrap();
-    s.insert_tokens(&tokens("4", "fam-4", None, "abc", "user-2")).await.unwrap();
+    connect(&*s, "4", "fam-4", "abc", "user-2").await;
     let list = s.connections("user-1", t0() + Duration::hours(3)).await.unwrap();
     let ids: Vec<&str> = list.iter().map(|c| c.client_id.as_str()).collect();
     assert_eq!(ids, ["def", "abc"]);
@@ -327,43 +393,48 @@ async fn connections_list_live_apps_newest_first<S: Storage>(s: Arc<S>) {
 
 async fn disconnecting_ends_tokens_and_unused_codes<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["abc", "def"]).await;
-    s.insert_code(&code("h1", "abc", "user-1")).await.unwrap();
-    s.insert_code(&code("h2", "def", "user-1")).await.unwrap();
-    s.insert_tokens(&tokens("1", "fam-1", None, "abc", "user-1")).await.unwrap();
-    s.insert_tokens(&tokens("2", "fam-2", None, "def", "user-1")).await.unwrap();
+    s.insert_code(&code("h1", "fam-9", "abc", "user-1")).await.unwrap();
+    s.insert_code(&code("h2", "fam-8", "def", "user-1")).await.unwrap();
+    connect(&*s, "1", "fam-1", "abc", "user-1").await;
+    connect(&*s, "2", "fam-2", "def", "user-1").await;
     assert_eq!(s.disconnect("user-1", "abc", t0()).await.unwrap(), 1);
-    assert!(s.access("access-1", t0()).await.unwrap().is_none());
-    assert!(s.access("access-2", t0()).await.unwrap().is_some(), "another app stays connected");
-    assert!(s.consume_code("h1", t0()).await.unwrap().unwrap().was_used, "its unused code is spent");
+    assert!(!live(&*s, "1").await);
+    assert!(live(&*s, "2").await, "another app stays connected");
+    assert!(s.code("h1").await.unwrap().unwrap().used, "its unused code is spent");
+    assert_ne!(s.exchange_code("h1", t0(), &tokens("5", "fam-9", "abc", "user-1")).await.unwrap(), Exchange::Issued);
     assert_eq!(s.disconnect_all("user-1", t0()).await.unwrap(), 1);
-    assert!(s.access("access-2", t0()).await.unwrap().is_none());
-    assert!(s.consume_code("h2", t0()).await.unwrap().unwrap().was_used);
+    assert!(!live(&*s, "2").await);
+    assert_ne!(s.exchange_code("h2", t0(), &tokens("6", "fam-8", "def", "user-1")).await.unwrap(), Exchange::Issued);
+    assert!(!live(&*s, "6").await);
 }
 
 async fn sweeping_deletes_only_what_is_no_use<S: Storage>(s: Arc<S>) {
     with_clients(&*s, &["used", "unused"]).await;
     s.client_connected("used", t0()).await.unwrap();
-    let mut doc = client("https://app.example/c.json", Registration::MetadataDocument);
-    doc.secret_hash = None;
-    s.upsert_client(&doc).await.unwrap();
-    s.insert_code(&code("expired", "used", "user-1")).await.unwrap();
-    s.insert_code(&code("with-tokens", "used", "user-1")).await.unwrap();
-    let mut fresh = code("fresh", "used", "user-1");
+    let doc = |id: &str| Client { secret_hash: None, ..client(id, Registration::MetadataDocument) };
+    s.upsert_client(&doc("https://app.example/connected.json")).await.unwrap();
+    s.client_connected("https://app.example/connected.json", t0()).await.unwrap();
+    s.upsert_client(&doc("https://app.example/never.json")).await.unwrap();
+    s.insert_code(&code("expired", "fam-x", "used", "user-1")).await.unwrap();
+    let mut fresh = code("fresh", "fam-y", "used", "user-1");
     fresh.expires_at = t0() + Duration::days(30);
     s.insert_code(&fresh).await.unwrap();
-    s.insert_tokens(&tokens("1", "fam-1", Some("with-tokens"), "used", "user-1")).await.unwrap();
-    let mut old = tokens("2", "fam-2", None, "used", "user-1");
+    connect(&*s, "1", "fam-1", "used", "user-1").await;
+    let mut old = tokens("2", "fam-2", "used", "user-1");
     old.refresh_expires_at = t0() + Duration::days(1);
-    s.insert_tokens(&old).await.unwrap();
+    connect_with(&*s, old).await;
     let swept = s.sweep(t0() + Duration::days(2)).await.unwrap();
-    assert_eq!((swept.tokens, swept.codes, swept.clients), (1, 1, 1), "{swept:?}");
+    assert_eq!((swept.tokens, swept.clients), (1, 2), "{swept:?}");
+    // The expired codes: "expired", and the old pair's code (its tokens are gone). The live pair's code stays.
+    assert_eq!(swept.codes, 2, "{swept:?}");
     assert!(s.client("unused").await.unwrap().is_none(), "a registered app nobody connected");
+    assert!(s.client("https://app.example/never.json").await.unwrap().is_none(), "a document's app nobody connected");
     assert!(s.client("used").await.unwrap().is_some());
-    assert!(s.client("https://app.example/c.json").await.unwrap().is_some(), "a document's app is kept");
-    assert!(s.consume_code("expired", t0()).await.unwrap().is_none());
-    assert!(s.consume_code("with-tokens", t0()).await.unwrap().is_some(), "its tokens are live, so it stays");
-    assert!(s.consume_code("fresh", t0()).await.unwrap().is_some());
-    assert!(s.access("access-1", t0()).await.unwrap().is_some());
+    assert!(s.client("https://app.example/connected.json").await.unwrap().is_some());
+    assert!(s.code("expired").await.unwrap().is_none());
+    assert!(s.code("code-access-1").await.unwrap().is_some(), "its tokens are live, so it stays");
+    assert!(s.code("fresh").await.unwrap().is_some());
+    assert!(live(&*s, "1").await);
 }
 
 #[cfg(test)]
