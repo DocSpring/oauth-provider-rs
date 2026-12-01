@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the crates follow [semantic versioning](https://semver.org/). All crates in this repository share one version.
+
+## [Unreleased]
+
+## [0.1.0]
+
+The first release, extracted from the OAuth server in Talira (talira.ai), which is itself a port of DocSpring's MCP
+OAuth server.
+
+### Added
+
+- `oauth-provider`: the authorization code flow with PKCE S256; client ID metadata documents and dynamic client
+  registration; `iss` in authorization responses; resource-bound tokens; authorization server and protected
+  resource metadata; rotating refresh tokens with family revocation on reuse; revocation and introspection; consent
+  verdicts with lookalike detection; the `Storage` trait and an in-memory store.
+- `oauth-provider-axum`: the JSON endpoints, the consent flow through `AuthorizeApp`, and `require_bearer`.
+- `oauth-provider-postgres` and `oauth-provider-sqlite`: `Storage` implementations.
+- `oauth-provider-storage-tests`: the storage conformance suite.
+- `oauth-provider-mcp`: known MCP clients, `HttpDocuments` and `mcp_config`.
+- `oauth-provider-verify`: `Introspector`.

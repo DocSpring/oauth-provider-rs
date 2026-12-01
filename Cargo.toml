@@ -9,7 +9,7 @@ rust-version = "1.94"
 license = "Apache-2.0"
 repository = "https://github.com/DocSpring/oauth-provider-rs"
 homepage = "https://github.com/DocSpring/oauth-provider-rs"
-authors = ["DocSpring <engineering@docspring.com>"]
+authors = ["DocSpring"]
 keywords = ["oauth", "oauth2", "mcp", "authorization", "pkce"]
 categories = ["authentication", "web-programming::http-server"]
 
