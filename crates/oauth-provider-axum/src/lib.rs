@@ -191,8 +191,14 @@ pub struct ConsentPage {
     /// Hidden fields the form must post back unchanged, besides your CSRF token and `decision` (`approve` or
     /// `deny`). Post to the same path.
     pub hidden: Vec<(String, String)>,
-    /// The source the page's `Content-Security-Policy` `form-action` must allow so the form can redirect to the app.
-    /// The adapter adds `X-Frame-Options: DENY`; set `frame-ancestors 'none'` in your CSP too.
+    /// Where the form redirects to after a decision: the app's origin, or its own scheme. Don't use it for a
+    /// `form-action` CSP: Chrome checks every hop after the post, so clients whose callback redirects again (a
+    /// loopback relay) are blocked after approval. The adapter adds `X-Frame-Options: DENY`; set
+    /// `frame-ancestors 'none'` in your CSP too, and leave `form-action` out.
+    #[deprecated(
+        since = "0.1.3",
+        note = "a form-action CSP breaks clients whose callback redirects again; leave form-action out"
+    )]
     pub form_action: Option<String>,
 }
 
@@ -326,6 +332,7 @@ async fn authorize_form<S: Storage, A: AuthorizeApp>(
         scopes: req.scopes.clone(),
         viewer,
         hidden: req.params.clone(),
+        #[allow(deprecated)]
         form_action: req.form_action_source(),
     };
     page_headers(st.app.consent_page(&mut parts, page).await)

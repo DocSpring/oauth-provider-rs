@@ -152,6 +152,15 @@ impl AuthorizationRequest {
 
     /// The source a Content-Security-Policy `form-action` needs so the consent form can redirect to the app (Chrome
     /// checks a form's redirects): its origin, or for an app's own scheme, the scheme.
+    ///
+    /// Don't put a `form-action` directive on the consent page. Chrome checks every hop after the form posts, so a
+    /// client whose callback redirects again (a loopback relay passing the code on to a hosted callback, as
+    /// Executor's does) is blocked after approval: the page just sits there. `frame-ancestors 'none'` and the
+    /// adapter's CSRF and Origin checks are what protect the form.
+    #[deprecated(
+        since = "0.1.3",
+        note = "a form-action CSP breaks clients whose callback redirects again; leave form-action out"
+    )]
     #[must_use]
     pub fn form_action_source(&self) -> Option<String> {
         let u = Url::parse(&self.redirect_uri).ok()?;

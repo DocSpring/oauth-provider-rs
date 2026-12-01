@@ -72,6 +72,7 @@ impl AuthorizeApp for TestApp {
         (StatusCode::SEE_OTHER, [(header::LOCATION, to)]).into_response()
     }
 
+    #[allow(deprecated)]
     async fn consent_page(&self, _parts: &mut Parts, page: ConsentPage) -> Response {
         axum::Json(json!({
             "app": page.client.name,

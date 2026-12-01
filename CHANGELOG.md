@@ -5,6 +5,16 @@ and the crates follow [semantic versioning](https://semver.org/). All crates in 
 
 ## [Unreleased]
 
+## [0.1.3]
+
+### Deprecated
+
+- oauth-provider: `AuthorizationRequest::form_action_source`, and oauth-provider-axum: `ConsentPage::form_action`.
+  They invited a `form-action` Content-Security-Policy on the consent page, and Chrome checks every redirect after a
+  form posts: a client whose callback redirects again (a loopback relay passing the code on to a hosted callback) was
+  blocked after the person approved, and the page just sat there. Leave `form-action` out; `frame-ancestors 'none'`
+  and the CSRF and Origin checks protect the form. Both go in 0.2.
+
 ## [0.1.2]
 
 ### Added
