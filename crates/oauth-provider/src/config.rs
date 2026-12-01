@@ -87,6 +87,8 @@ pub struct Config {
     pub service_name: String,
     /// A page about connecting, for the metadata documents.
     pub service_documentation: Option<String>,
+    /// Allows http URLs on any host (`allow_http`): for development servers only.
+    pub allow_http: bool,
 }
 
 fn trimmed(s: &str) -> String {
@@ -114,6 +116,7 @@ impl Config {
             protected_names: vec![],
             service_name: "This service".to_string(),
             service_documentation: None,
+            allow_http: false,
             issuer,
         }
     }
@@ -177,6 +180,14 @@ impl Config {
         self
     }
 
+    /// Allows http URLs on any host, not just localhost: for a development server reached by its LAN name. Never in
+    /// production, where tokens and codes would cross the network in the clear.
+    #[must_use]
+    pub const fn allow_http(mut self) -> Self {
+        self.allow_http = true;
+        self
+    }
+
     /// Turns dynamic client registration off.
     #[must_use]
     pub fn without_dynamic_registration(mut self) -> Self {
@@ -213,7 +224,7 @@ impl Config {
         let web_url = |name: &str, u: &str| -> Result<(), ConfigError> {
             let Ok(url) = Url::parse(u) else { return Err(ConfigError(format!("{name} isn't a URL: {u}"))) };
             let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-            if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+            if url.scheme() != "https" && !(url.scheme() == "http" && (local || self.allow_http)) {
                 return Err(ConfigError(format!("{name} must be https (http only for localhost): {u}")));
             }
             if url.query().is_some() || url.fragment().is_some() {

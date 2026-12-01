@@ -12,6 +12,7 @@ OAuth server.
 
 ### Added
 
+- `oauth-provider`: `Config::validate` (run by `Provider::new`), and `Config::allow_http` for development servers.
 - `oauth-provider`: the authorization code flow with PKCE S256; client ID metadata documents and dynamic client
   registration; `iss` in authorization responses; resource-bound tokens; authorization server and protected
   resource metadata; rotating refresh tokens with family revocation on reuse; revocation and introspection; consent
