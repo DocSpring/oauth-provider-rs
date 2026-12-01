@@ -5,6 +5,14 @@ and the crates follow [semantic versioning](https://semver.org/). All crates in 
 
 ## [Unreleased]
 
+## [0.1.1]
+
+### Changed
+
+- oauth-provider-axum: the consent and error pages send `Referrer-Policy: same-origin` instead of `no-referrer`. With
+  `no-referrer`, browsers post the consent form with `Origin: null`, so an app couldn't check the form came from its
+  own page. The redirect that carries the code keeps `no-referrer`.
+
 ## [0.1.0]
 
 The first release, extracted from the OAuth server in Talira (talira.ai), which is itself a port of DocSpring's MCP

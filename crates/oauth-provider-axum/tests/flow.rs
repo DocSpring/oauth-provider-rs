@@ -345,6 +345,7 @@ async fn the_full_flow_registration_consent_tokens_refresh_reuse_and_revocation(
     let (status, headers, body) = w.send(req).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(headers[header::REFERRER_POLICY], "same-origin");
     let page: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(page["verified"], false);
     assert_eq!(page["just_signed_up"], true);
