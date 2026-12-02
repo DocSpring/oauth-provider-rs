@@ -1,0 +1,50 @@
+# Publish the workspace's crates to crates.io once CI passes on main with a version (Cargo.toml's
+# workspace.package.version) crates.io doesn't have yet, so a version bump is all a release takes. It uses crates.io's
+# trusted publishing: the job trades GitHub's OIDC token for a short-lived crates.io token, so no token is stored
+# anywhere. Each crate has a trusted publisher on crates.io for DocSpring/oauth-provider-rs's release.yml.
+name: Release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - id: version
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          code=$(curl -s -o /dev/null -w '%{http_code}' -A 'oauth-provider release (github.com/DocSpring/oauth-provider-rs)' \
+            "https://crates.io/api/v1/crates/oauth-provider/$version")
+          if [ "$code" = 200 ]; then
+            echo "oauth-provider $version is already on crates.io"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Publishing $version"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.version.outputs.publish == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - id: auth
+        if: steps.version.outputs.publish == 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+      # Every crate of the workspace, in dependency order.
+      - if: steps.version.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked --workspace

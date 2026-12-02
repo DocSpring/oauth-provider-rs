@@ -29,3 +29,9 @@ locally, and they fail in CI.
 - Specs cited by number (RFC 8707, section 2) where a rule comes from one.
 
 By contributing, you agree that your contributions are licensed under the Apache-2.0 licence.
+
+## Releasing
+
+A release is a version bump: change `version` under `[workspace.package]` in `Cargo.toml`, move the changelog's
+Unreleased entries under the new version, and merge. Once CI passes on main, `.github/workflows/release.yml` publishes
+every crate to crates.io with trusted publishing (GitHub's OIDC token, no stored crates.io token).
