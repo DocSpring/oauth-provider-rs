@@ -2,12 +2,13 @@
 # workspace.package.version) crates.io doesn't have yet, so a version bump is all a release takes. It uses crates.io's
 # trusted publishing: the job trades GitHub's OIDC token for a short-lived crates.io token, so no token is stored
 # anywhere. Each crate has a trusted publisher on crates.io for DocSpring/oauth-provider-rs's release.yml.
+#
+# A push to main runs CI here (ci.yml as a reusable workflow) and publishes after it. Trusted publishing refuses
+# tokens to `workflow_run` runs, so this can't wait for ci.yml's own run instead (0.1.4's release failed that way).
 name: Release
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
     branches: [main]
   workflow_dispatch:
 
@@ -15,8 +16,11 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   publish:
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    needs: ci
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -24,8 +28,6 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - id: version
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)

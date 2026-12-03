@@ -1,9 +1,9 @@
 name: CI
 
+# On main, release.yml runs this workflow before it publishes.
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
