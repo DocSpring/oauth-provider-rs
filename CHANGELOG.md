@@ -5,6 +5,19 @@ and the crates follow [semantic versioning](https://semver.org/). All crates in 
 
 ## [Unreleased]
 
+## [0.1.4]
+
+### Added
+
+- oauth-provider: `Provider::disconnect_resource(subject, resource)` and `Storage::disconnect_resource`, which end
+  every connection someone has to one resource, whatever the app: their access and refresh tokens for it are revoked
+  with their families, and their codes for it not yet exchanged are spent. Their connections to other resources stay.
+  It returns what it revoked (`storage::Revoked`: connections, token pairs and codes), and zeroes when called again.
+  For taking away access to one resource, such as a staff-only endpoint, without SQL against the storage's tables.
+  The storage method has a default that returns an error, so a `Storage` written before 0.1.4 still compiles; the
+  in-memory, PostgreSQL and SQLite storage implement it, and 0.2 makes it required.
+- oauth-provider-storage-tests: `disconnecting_a_resource_ends_only_that_resource`.
+
 ## [0.1.3]
 
 ### Deprecated
