@@ -1099,8 +1099,11 @@ mod tests {
         use chrono::Duration;
 
         let admin = "https://mcp.example.com/mcp/admin";
-        let mut config =
-            Config::new("https://mcp.example.com", "https://app.example.com/oauth/authorize", "https://mcp.example.com/mcp");
+        let mut config = Config::new(
+            "https://mcp.example.com",
+            "https://app.example.com/oauth/authorize",
+            "https://mcp.example.com/mcp",
+        );
         config.resources.push(admin.to_string());
         let p = Provider::new(config, MemoryStorage::new()).unwrap();
         let now = p.now();

@@ -420,7 +420,9 @@ async fn connect_to<S: Storage>(s: &S, n: &str, family: &str, client_id: &str, s
     let mut t = tokens(n, family, client_id, subject);
     t.resource = resource.to_string();
     let hash = format!("code-{}", t.access_hash);
-    s.insert_code(&NewCode { resource: resource.to_string(), ..code(&hash, family, client_id, subject) }).await.unwrap();
+    s.insert_code(&NewCode { resource: resource.to_string(), ..code(&hash, family, client_id, subject) })
+        .await
+        .unwrap();
     assert_eq!(s.exchange_code(&hash, t0(), &t).await.unwrap(), Exchange::Issued);
 }
 
