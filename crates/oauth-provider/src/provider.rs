@@ -16,7 +16,7 @@ use crate::config::{Config, ConfigError};
 use crate::consent::{self, Screen};
 use crate::error::OAuthError;
 use crate::resource;
-use crate::storage::{Exchange, NewCode, NewTokens, Rotation, Storage, StorageError};
+use crate::storage::{Exchange, NewCode, NewTokens, Revoked, Rotation, Storage, StorageError};
 use crate::token::{self, Kind};
 
 /// The parameters of an authorization request that a consent form carries through, and that signing in carries back.
@@ -967,6 +967,38 @@ impl<S: Storage> Provider<S> {
         Ok(())
     }
 
+    /// Ends every connection `subject` has to `resource`, whatever the app: their access and refresh tokens for it
+    /// stop working, later refreshes and replays are refused, and a code they approved for it but no app has
+    /// exchanged yet can't be. Their connections to other resources stay. Use it when someone loses access to one
+    /// resource, such as a staff-only endpoint, without signing them out of the rest.
+    ///
+    /// `resource` matches as the authorization endpoint matches it (`resource::same`). Returns what it revoked;
+    /// calling it again revokes nothing more and returns zeroes.
+    ///
+    /// ```
+    /// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+    /// use oauth_provider::{Config, Provider, memory::MemoryStorage};
+    ///
+    /// let config = Config::new(
+    ///     "https://mcp.example.com",
+    ///     "https://app.example.com/oauth/authorize",
+    ///     "https://mcp.example.com/mcp/admin",
+    /// );
+    /// let provider = Provider::new(config, MemoryStorage::new()).expect("a valid config");
+    /// // Someone stopped being staff: end their connections to the admin endpoint.
+    /// let revoked = provider.disconnect_resource("user-42", "https://mcp.example.com/mcp/admin").await?;
+    /// println!("revoked {} connections ({} token pairs, {} codes)", revoked.families, revoked.tokens, revoked.codes);
+    /// # Ok::<(), oauth_provider::StorageError>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// # Errors
+    /// A storage error, or a storage that doesn't implement `Storage::disconnect_resource`.
+    pub async fn disconnect_resource(&self, subject: &str, resource: &str) -> Result<Revoked, StorageError> {
+        let resource = resource::find(resource, &self.config.resources).unwrap_or(resource);
+        self.storage.disconnect_resource(subject, resource, self.now()).await
+    }
+
     /// Token introspection (RFC 7662), for resource servers that hold one of the introspection secrets
     /// (`Config::with_introspection`), sent as `Authorization: Bearer <secret>`.
     ///
@@ -1060,6 +1092,38 @@ impl<S: Storage> Provider<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disconnecting_a_resource_matches_it_as_the_authorization_endpoint_does() {
+        use crate::memory::MemoryStorage;
+        use chrono::Duration;
+
+        let admin = "https://mcp.example.com/mcp/admin";
+        let mut config =
+            Config::new("https://mcp.example.com", "https://app.example.com/oauth/authorize", "https://mcp.example.com/mcp");
+        config.resources.push(admin.to_string());
+        let p = Provider::new(config, MemoryStorage::new()).unwrap();
+        let now = p.now();
+        let code = |hash: &str, resource: &str| NewCode {
+            code_hash: hash.into(),
+            family_id: format!("fam-{hash}"),
+            client_id: "abc".into(),
+            subject: "user-1".into(),
+            redirect_uri: "https://app.example/cb".into(),
+            code_challenge: "c".repeat(43),
+            resource: resource.into(),
+            scope: "admin".into(),
+            created_at: now,
+            expires_at: now + Duration::minutes(10),
+        };
+        p.storage().insert_code(&code("a", admin)).await.unwrap();
+        p.storage().insert_code(&code("m", "https://mcp.example.com/mcp")).await.unwrap();
+        let revoked = p.disconnect_resource("user-1", "HTTPS://MCP.example.com/mcp/admin/").await.unwrap();
+        assert_eq!(revoked, Revoked { families: 1, tokens: 0, codes: 1 });
+        assert!(p.storage().code("a").await.unwrap().unwrap().used);
+        assert!(!p.storage().code("m").await.unwrap().unwrap().used);
+        assert_eq!(p.disconnect_resource("user-1", admin).await.unwrap(), Revoked::default());
+    }
 
     #[test]
     fn a_parameter_sent_twice_is_refused() {

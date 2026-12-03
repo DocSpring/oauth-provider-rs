@@ -20,7 +20,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use oauth_provider::clients::{Client, Registration};
 use oauth_provider::storage::{
-    Access, Code, Connection, Exchange, NewCode, NewTokens, Result, Rotation, Storage, StorageError, Swept, Tokens,
+    Access, Code, Connection, Exchange, NewCode, NewTokens, Result, Revoked, Rotation, Storage, StorageError, Swept,
+    Tokens,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
@@ -421,6 +422,39 @@ impl Storage for PostgresStorage {
 
     async fn disconnect_all(&self, subject: &str, at: DateTime<Utc>) -> Result<u64> {
         self.disconnect_where(subject, None, at).await
+    }
+
+    async fn disconnect_resource(&self, subject: &str, resource: &str, at: DateTime<Utc>) -> Result<Revoked> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        // Codes, then families, then tokens: the same order as an exchange.
+        let spent: Vec<String> = sqlx::query_scalar(
+            "UPDATE oauth_codes SET used_at = $3 WHERE subject = $1 AND resource = $2 AND used_at IS NULL RETURNING family_id",
+        )
+        .bind(subject)
+        .bind(resource)
+        .bind(at)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        let mut families: Vec<String> = sqlx::query_scalar(
+            "SELECT family_id FROM oauth_codes WHERE subject = $1 AND resource = $2
+             UNION SELECT family_id FROM oauth_tokens WHERE subject = $1 AND resource = $2",
+        )
+        .bind(subject)
+        .bind(resource)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        families.sort();
+        let mut revoked = Revoked { codes: spent.len() as u64, ..Revoked::default() };
+        for family in &families {
+            if !lock_family(&mut tx, family).await? {
+                revoked.families += 1;
+            }
+            revoked.tokens += revoke_family_in(&mut tx, family, at).await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(revoked)
     }
 
     async fn sweep(&self, before: DateTime<Utc>) -> Result<Swept> {

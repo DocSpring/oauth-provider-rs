@@ -10,7 +10,8 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::clients::Client;
 use crate::storage::{
-    Access, Code, Connection, Exchange, NewCode, NewTokens, Result, Rotation, Storage, StorageError, Swept, Tokens,
+    Access, Code, Connection, Exchange, NewCode, NewTokens, Result, Revoked, Rotation, Storage, StorageError, Swept,
+    Tokens,
 };
 
 #[derive(Debug, Clone)]
@@ -63,6 +64,31 @@ impl State {
             .chain(self.codes.values().filter(|c| pick(&c.subject, &c.client_id)).map(|c| c.family_id.clone()))
             .collect();
         families.iter().map(|f| self.revoke_family(f, at)).sum()
+    }
+
+    fn disconnect_resource(&mut self, subject: &str, resource: &str, at: DateTime<Utc>) -> Revoked {
+        let mut revoked = Revoked::default();
+        let mut families: HashSet<String> = HashSet::new();
+        for c in self.codes.values_mut().filter(|c| c.subject == subject && c.resource == resource) {
+            if !c.used {
+                c.used = true;
+                revoked.codes += 1;
+            }
+            families.insert(c.family_id.clone());
+        }
+        families.extend(
+            self.tokens
+                .iter()
+                .filter(|r| r.t.subject == subject && r.t.resource == resource)
+                .map(|r| r.t.family_id.clone()),
+        );
+        for f in &families {
+            if !self.revoked_families.contains(f) {
+                revoked.families += 1;
+            }
+            revoked.tokens += self.revoke_family(f, at);
+        }
+        revoked
     }
 }
 
@@ -271,6 +297,10 @@ impl Storage for MemoryStorage {
 
     async fn disconnect_all(&self, subject: &str, at: DateTime<Utc>) -> Result<u64> {
         Ok(self.with(|s| s.disconnect(at, |sub, _| sub == subject)))
+    }
+
+    async fn disconnect_resource(&self, subject: &str, resource: &str, at: DateTime<Utc>) -> Result<Revoked> {
+        Ok(self.with(|s| s.disconnect_resource(subject, resource, at)))
     }
 
     async fn sweep(&self, before: DateTime<Utc>) -> Result<Swept> {

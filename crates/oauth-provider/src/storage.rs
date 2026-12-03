@@ -212,6 +212,18 @@ pub struct Swept {
     pub clients: u64,
 }
 
+/// What `disconnect_resource` revoked. Each count is of what this call changed, so calling it again returns zeroes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Revoked {
+    /// Connections (families) revoked that weren't revoked before, including ones that only had a code not yet
+    /// exchanged.
+    pub families: u64,
+    /// Token pairs revoked.
+    pub tokens: u64,
+    /// Codes spent before they were exchanged.
+    pub codes: u64,
+}
+
 /// Where clients, codes and tokens live.
 #[async_trait]
 pub trait Storage: Send + Sync + 'static {
@@ -266,6 +278,17 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Ends every connection of every app to `subject`. Returns how many token pairs it revoked.
     async fn disconnect_all(&self, subject: &str, at: DateTime<Utc>) -> Result<u64>;
+
+    /// Ends every connection `subject` has to one resource (RFC 8707), whatever the app: revokes the families of their
+    /// tokens and codes bound to `resource` (`revoke_family`), and spends their codes for it not yet exchanged. Their
+    /// connections to other resources, and other people's, stay. Atomic, like `disconnect`.
+    ///
+    /// The default returns an error, so storage written before 0.1.4 still compiles; every storage in this
+    /// repository implements it, and 0.2 makes it required.
+    async fn disconnect_resource(&self, subject: &str, resource: &str, at: DateTime<Utc>) -> Result<Revoked> {
+        let _ = (subject, resource, at);
+        Err(StorageError::msg("this storage doesn't implement disconnect_resource"))
+    }
 
     /// Deletes what's no use any more, as of `before`: token pairs whose refresh token expired before it, codes that
     /// expired before it (and have no live tokens), and apps created before it that nobody ever connected (registered

@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use oauth_provider::clients::{Client, Registration};
-use oauth_provider::storage::{Exchange, NewCode, NewTokens, Rotation, Storage};
+use oauth_provider::storage::{Exchange, NewCode, NewTokens, Revoked, Rotation, Storage};
 
 type BoxFuture<'a> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -79,6 +79,7 @@ pub fn tests<S: Storage>() -> Vec<Test<S>> {
         t!(revocation_finds_a_family_only_for_its_client),
         t!(connections_list_live_apps_newest_first),
         t!(disconnecting_ends_tokens_and_unused_codes),
+        t!(disconnecting_a_resource_ends_only_that_resource),
         t!(sweeping_deletes_only_what_is_no_use),
     ]
 }
@@ -412,6 +413,58 @@ async fn disconnecting_ends_tokens_and_unused_codes<S: Storage>(s: Arc<S>) {
     assert!(!live(&*s, "2").await);
     assert_ne!(s.exchange_code("h2", t0(), &tokens("6", "fam-8", "def", "user-1")).await.unwrap(), Exchange::Issued);
     assert!(!live(&*s, "6").await);
+}
+
+/// A connection to `resource`: a code for `family`, exchanged for tokens `n`.
+async fn connect_to<S: Storage>(s: &S, n: &str, family: &str, client_id: &str, subject: &str, resource: &str) {
+    let mut t = tokens(n, family, client_id, subject);
+    t.resource = resource.to_string();
+    let hash = format!("code-{}", t.access_hash);
+    s.insert_code(&NewCode { resource: resource.to_string(), ..code(&hash, family, client_id, subject) }).await.unwrap();
+    assert_eq!(s.exchange_code(&hash, t0(), &t).await.unwrap(), Exchange::Issued);
+}
+
+async fn disconnecting_a_resource_ends_only_that_resource<S: Storage>(s: Arc<S>) {
+    const ADMIN: &str = "https://mcp.example.com/mcp/admin";
+    let admin_code = |hash: &str, family: &str, client_id: &str, subject: &str| NewCode {
+        resource: ADMIN.to_string(),
+        ..code(hash, family, client_id, subject)
+    };
+    with_clients(&*s, &["abc", "def"]).await;
+    // user-1 on the admin resource: two apps (one refreshed once), a code not yet exchanged, and a connection that
+    // was revoked before.
+    connect_to(&*s, "1", "fam-1", "abc", "user-1", ADMIN).await;
+    let mut successor = tokens("1b", "fam-1", "abc", "user-1");
+    successor.resource = ADMIN.to_string();
+    assert_eq!(s.rotate("refresh-1", t0(), &successor).await.unwrap(), Rotation::Rotated);
+    connect_to(&*s, "2", "fam-2", "def", "user-1", ADMIN).await;
+    s.insert_code(&admin_code("h-admin", "fam-3", "def", "user-1")).await.unwrap();
+    connect_to(&*s, "8", "fam-8", "abc", "user-1", ADMIN).await;
+    s.revoke_family("fam-8", t0()).await.unwrap();
+    // user-1 on another resource, and user-2 on the admin resource.
+    connect(&*s, "4", "fam-4", "abc", "user-1").await;
+    s.insert_code(&code("h-mcp", "fam-5", "abc", "user-1")).await.unwrap();
+    connect_to(&*s, "6", "fam-6", "abc", "user-2", ADMIN).await;
+    s.insert_code(&admin_code("h-other", "fam-7", "abc", "user-2")).await.unwrap();
+
+    let revoked = s.disconnect_resource("user-1", ADMIN, t0()).await.unwrap();
+    assert_eq!(revoked, Revoked { families: 3, tokens: 2, codes: 1 }, "fam-1, fam-2 and fam-3; not fam-8 again");
+    assert!(!live(&*s, "1b").await && !live(&*s, "2").await);
+    assert_ne!(s.rotate("refresh-1b", t0(), &tokens("9", "fam-1", "abc", "user-1")).await.unwrap(), Rotation::Rotated);
+    assert!(!live(&*s, "9").await);
+    assert!(s.code("h-admin").await.unwrap().unwrap().used, "the code not yet exchanged is spent");
+    let mut late = tokens("10", "fam-3", "def", "user-1");
+    late.resource = ADMIN.to_string();
+    assert_ne!(s.exchange_code("h-admin", t0(), &late).await.unwrap(), Exchange::Issued);
+    assert!(!live(&*s, "10").await);
+
+    assert!(live(&*s, "4").await, "their connection to another resource stays");
+    assert!(!s.code("h-mcp").await.unwrap().unwrap().used, "and their code for it");
+    assert!(live(&*s, "6").await, "someone else's admin connection stays");
+    assert!(!s.code("h-other").await.unwrap().unwrap().used, "and their code");
+
+    assert_eq!(s.disconnect_resource("user-1", ADMIN, t0()).await.unwrap(), Revoked::default(), "again: nothing more");
+    assert_eq!(s.disconnect_resource("user-3", ADMIN, t0()).await.unwrap(), Revoked::default(), "someone with nothing");
 }
 
 async fn sweeping_deletes_only_what_is_no_use<S: Storage>(s: Arc<S>) {
