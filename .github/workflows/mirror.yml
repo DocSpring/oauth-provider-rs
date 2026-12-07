@@ -1,0 +1,101 @@
+# Copies the images in .github/mirror.txt from Docker Hub to ghcr.io/<org>/<repo>/mirror/<name>, keeping their
+# digests, so CI pulls them from GitHub's own registry. Runs on main when the list changes, weekly to repair a deleted
+# copy, and by hand. Only main runs it; CI pins the copies by digest, so a tag overwritten from a branch changes nothing
+# CI runs. The packages are private: jobs log in with GITHUB_TOKEN (packages: read), forks' pull requests included.
+name: Mirror base images
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/mirror.txt, .github/workflows/mirror.yml]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: mirror-base-images
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install crane (go-containerregistry), checksum verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: v0.22.1
+          SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+        run: |
+          cd "$RUNNER_TEMP"
+          gh release download "$VERSION" -R google/go-containerregistry \
+            -p go-containerregistry_Linux_x86_64.tar.gz
+          # Pinned here, not read from the release's own checksums.txt, so a replaced release can't pass.
+          echo "$SHA256  go-containerregistry_Linux_x86_64.tar.gz" | sha256sum -c -
+          tar -xzf go-containerregistry_Linux_x86_64.tar.gz crane
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: printf '%s' "$TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env:
+          TOKEN: ${{ github.token }}
+      - name: Copy each image, retrying Docker Hub's hiccups
+        run: |
+          repo=${GITHUB_REPOSITORY,,}
+          status=0
+          while read -r name source; do
+            case "$name" in ''|\#*) continue ;; esac
+            want=${source##*@}
+            dest=ghcr.io/$repo/mirror/$name
+            if [ "$(crane digest "$dest" 2>/dev/null)" = "$want" ]; then echo "up to date: $dest"; continue; fi
+            for attempt in 1 2 3 4 5; do
+              crane copy "$source" "$dest" && break
+              [ "$attempt" = 5 ] || { echo "attempt $attempt failed; retrying in $((attempt * 20)) s"; sleep $((attempt * 20)); }
+            done
+            got=$(crane digest "$dest" 2>/dev/null || true)
+            if [ "$got" = "$want" ]; then echo "copied: $dest@$want"; else echo "::error::$dest is ${got:-missing}, want $want"; status=1; fi
+          done < .github/mirror.txt
+          exit $status
+      # Private packages are billed for storage: a copy that's neither listed nor pinned anywhere in this checkout's
+      # workflows or scripts goes once it's a week old (pinned ones stay, so a bump never breaks main's CI before it
+      # switches; the week gives branches time to rebase). Only images still listed are looked at: when a line goes,
+      # delete its package by hand. Only the workflow's own packages (this repo's mirror) are touched.
+      - name: Remove copies no longer listed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo_name=${GITHUB_REPOSITORY#*/}
+          repo_name=${repo_name,,}
+          cutoff=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          declare -A wanted
+          while read -r name source; do
+            case "$name" in ''|\#*) continue ;; esac
+            wanted[${name%%:*}]+=" ${source##*@}"
+          done < .github/mirror.txt
+          while IFS=@ read -r image digest; do
+            wanted[${image%%:*}]+=" $digest"
+          done < <(grep -rshoE "$repo_name/mirror/[a-z0-9._-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}" .github scripts docker |
+            sed "s|^$repo_name/mirror/||" | sort -u)
+          for image in "${!wanted[@]}"; do
+            package=$repo_name%2Fmirror%2F$image
+            if ! versions=$(gh api --paginate "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$package/versions" \
+              --jq ".[] | select(.updated_at < \"$cutoff\") | \"\(.id) \(.name)\""); then
+              echo "::warning::could not list $repo_name/mirror/$image's versions, so none were removed"
+              continue
+            fi
+            [ -n "$versions" ] || continue
+            printf '%s\n' "$versions" |
+              while read -r id digest; do
+                case " ${wanted[$image]} " in *" $digest "*) continue ;; esac
+                if gh api -X DELETE "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$package/versions/$id" >/dev/null; then
+                  echo "removed $repo_name/mirror/$image@$digest"
+                else
+                  echo "::warning::could not remove $repo_name/mirror/$image@$digest (version $id)"
+                fi
+              done
+          done
