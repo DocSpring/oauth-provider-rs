@@ -1,7 +1,8 @@
 # Copies the images in .github/mirror.txt from Docker Hub to ghcr.io/<org>/<repo>/mirror/<name>, keeping their
 # digests, so CI pulls them from GitHub's own registry. Runs on main when the list changes, weekly to repair a deleted
 # copy, and by hand. Only main runs it; CI pins the copies by digest, so a tag overwritten from a branch changes nothing
-# CI runs. The packages are private: jobs log in with GITHUB_TOKEN (packages: read), forks' pull requests included.
+# CI runs. A private package needs a login with GITHUB_TOKEN (packages: read), which forks' pull requests have too; a
+# public one needs none.
 name: Mirror base images
 
 on:
@@ -61,7 +62,7 @@ jobs:
             if [ "$got" = "$want" ]; then echo "copied: $dest@$want"; else echo "::error::$dest is ${got:-missing}, want $want"; status=1; fi
           done < .github/mirror.txt
           exit $status
-      # Private packages are billed for storage: a copy that's neither listed nor pinned anywhere in this checkout's
+      # Copies take storage (billed when private): a copy that's neither listed nor pinned anywhere in this checkout's
       # workflows or scripts goes once it's a week old (pinned ones stay, so a bump never breaks main's CI before it
       # switches; the week gives branches time to rebase). Only images still listed are looked at: when a line goes,
       # delete its package by hand. Only the workflow's own packages (this repo's mirror) are touched.
