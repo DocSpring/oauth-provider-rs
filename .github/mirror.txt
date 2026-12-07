@@ -1,0 +1,9 @@
+# Images CI pulls, copied from Docker Hub to ghcr.io/docspring/oauth-provider-rs/mirror/<name> by
+# .github/workflows/mirror.yml, so a Docker Hub outage can't stop CI.
+# Each digest is the source's linux/amd64 image manifest (CI's runners), not its multi-platform index: crane copies
+# just that, and CI pins ghcr.io/docspring/oauth-provider-rs/mirror/<name>@<digest> to the same bytes as the source.
+# To add or bump one: change its line here (`crane digest --platform linux/amd64 <image>`), merge, and once the
+# workflow has run on main, use the new digest in CI. The same format in every repo: <org>/<repo>/mirror/<name>.
+# amd64 only: a job on an arm64 runner or building for linux/arm64 needs a platform column first.
+# <name:tag>                     <source>@<linux/amd64 manifest digest>
+postgres:17                      docker.io/library/postgres@sha256:e711be2c7ff64c9eb8883fc87571621be6caa2f943d825a49e5d20ac5b0221d7
