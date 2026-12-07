@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  packages: read # the base-image mirror's private packages (.github/mirror.txt)
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -38,7 +39,11 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17
+        # From .github/mirror.txt: Docker Hub's postgres:17, linux/amd64.
+        image: ghcr.io/docspring/oauth-provider-rs/mirror/postgres:17@sha256:e711be2c7ff64c9eb8883fc87571621be6caa2f943d825a49e5d20ac5b0221d7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
